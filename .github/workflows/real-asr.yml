@@ -1,4 +1,4 @@
-name: V41905 real SenseVoice WASM preservation
+name: V41905b real SenseVoice WASM preservation
 on:
   workflow_dispatch:
 permissions:
@@ -167,7 +167,9 @@ jobs:
           done
           cp sherpa/LICENSE preserved/licenses/sherpa-onnx-LICENSE.txt
           curl -fsSL --retry 3 "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/LICENSE" -o preserved/licenses/model-source-LICENSE.txt
-          curl -fsSL --retry 3 https://huggingface.co/FunAudioLLM/SenseVoiceSmall/resolve/main/LICENSE -o preserved/licenses/SenseVoiceSmall-LICENSE.txt
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/modelscope/FunASR/9d3e62bc052fbcb4121caf80394806eef35622ca/MODEL_LICENSE -o preserved/licenses/SenseVoiceSmall-LICENSE.txt
+          test -s preserved/licenses/model-source-LICENSE.txt
+          grep -q "FunASR Model Open Source License Agreement" preserved/licenses/SenseVoiceSmall-LICENSE.txt
           cp asr-results.json preserved/
           cp /tmp/asr-results.txt preserved/browser-test.log
           sha256sum model/sense-voice.onnx model/tokens.txt model/ko.wav model/zh.wav sherpa/wasm/vad-asr/assets/silero_vad.onnx > preserved/source-inputs.sha256
