@@ -1,0 +1,239 @@
+name: V41908 PC private trial package
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v41908-pc
+  cancel-in-progress: false
+jobs:
+  pc-package:
+    runs-on: ubuntu-24.04
+    # Draft release assets require access to unpublished releases.
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    env:
+      MODEL_ROOT: https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+      BUNDLE_SHA: c1f06662fa5ea6828cdd3d1fb624115a4078339ef33b209fbb22b125f38d5c01
+    steps:
+      - name: Retrieve exact draft asset and verify every manifest entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/468578876" --jq '.draft == true and any(.assets[]; .id == 829973760 and .state == "uploaded")' | grep -x true
+          curl --fail --silent --show-error --location --retry 3 --max-time 600 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/829973760" -o runtime.zip
+          test "$(stat -c %s runtime.zip)" = 170915199
+          echo "$BUNDLE_SHA  runtime.zip" | sha256sum -c -
+          python - <<'PY'
+          import hashlib,json,pathlib,zipfile
+          root=pathlib.Path('bundle')
+          with zipfile.ZipFile('runtime.zip') as z:
+              assert z.testzip() is None
+              assert all(not pathlib.PurePosixPath(n).is_absolute() and '..' not in pathlib.PurePosixPath(n).parts for n in z.namelist())
+              z.extractall(root)
+          m=json.loads((root/'manifest.json').read_text())
+          assert str(m['run_id'])=='47245635720'
+          assert m['status']=='browser_smoke_pass_not_accuracy_certification'
+          for e in m['files']:
+              p=root/e['path']
+              assert p.stat().st_size==e['bytes'],e['path']
+              with p.open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()==e['sha256'],e['path']
+          for f in ('sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data','sherpa-onnx-asr.js'):
+              assert (root/'runtime'/f).is_file()
+          print('BUNDLE_REUSE_VERIFIED',len(m['files']))
+          PY
+          echo 'BUNDLE_REUSE_VERIFIED; no recompilation' >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the saved microphone overlay and build the loopback server
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/830012545" -o overlay.zip
+          echo "3fbbc9063ee621df7efd7c985c754d7e2c779004cec81ef9a4cd9eb2ffc8a38b  overlay.zip" | sha256sum -c -
+          python - <<'PY'
+          import pathlib,zipfile
+          with zipfile.ZipFile('overlay.zip') as z:
+              assert z.testzip() is None
+              for n in ('trial.html','trial.js','worker.js','trial-sw.js'):
+                  pathlib.Path('bundle/runtime',n).write_bytes(z.read(n))
+              pathlib.Path('bundle/mic-results.log').write_bytes(z.read('mic-results.log'))
+          PY
+          cat > bundle/server.go <<'GO'
+          package main
+          
+          import (
+           "fmt"
+           "log"
+           "mime"
+           "net"
+           "net/http"
+           "os"
+           "os/exec"
+           "path/filepath"
+           "runtime"
+           "time"
+          )
+          
+          func main() {
+           exe, err := os.Executable(); if err != nil { log.Fatal(err) }
+           root := filepath.Join(filepath.Dir(exe), "runtime")
+           for _, name := range []string{"trial.html","trial.js","worker.js","trial-sw.js","sherpa-onnx-asr.js","sherpa-onnx-wasm-main-vad-asr.js","sherpa-onnx-wasm-main-vad-asr.wasm","sherpa-onnx-wasm-main-vad-asr.data"} {
+            info, err := os.Stat(filepath.Join(root,name)); if err != nil || !info.Mode().IsRegular() || info.Size()==0 { log.Fatal("Missing runtime file: ",name) }
+           }
+           allowed:=map[string]bool{"/trial.html":true,"/trial.js":true,"/worker.js":true,"/trial-sw.js":true,"/sherpa-onnx-asr.js":true,"/sherpa-onnx-wasm-main-vad-asr.js":true,"/sherpa-onnx-wasm-main-vad-asr.wasm":true,"/sherpa-onnx-wasm-main-vad-asr.data":true}
+           _=mime.AddExtensionType(".wasm","application/wasm")
+           _=mime.AddExtensionType(".js","text/javascript; charset=utf-8")
+           fs:=http.FileServer(http.Dir(root))
+           handler:=http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+            if r.Host!="127.0.0.1:8765" && r.Host!="localhost:8765" {http.Error(w,"Invalid host",http.StatusForbidden);return}
+            if r.Method!="GET" && r.Method!="HEAD" {http.Error(w,"Method not allowed",http.StatusMethodNotAllowed);return}
+            if r.URL.Path=="/" {http.Redirect(w,r,"/trial.html",http.StatusTemporaryRedirect);return}
+            if !allowed[r.URL.Path] {http.NotFound(w,r);return}
+            w.Header().Set("X-Content-Type-Options","nosniff")
+            w.Header().Set("Cache-Control","no-cache")
+            fs.ServeHTTP(w,r)
+           })
+           ln,err:=net.Listen("tcp4","127.0.0.1:8765");if err!=nil {log.Fatal(err)}
+           url:="http://127.0.0.1:8765/trial.html"
+           fmt.Println("Chinese AI Tutor V3 - private local test")
+           fmt.Println(url)
+           fmt.Println("Keep this window open during the test. Ctrl+C to stop.")
+           if runtime.GOOS=="windows" && len(os.Args)==1 {if err:=exec.Command("rundll32.exe","url.dll,FileProtocolHandler",url).Start();err!=nil{log.Print("Open the address manually: ",err)}}
+           server:=&http.Server{Handler:handler,ReadHeaderTimeout:10*time.Second,IdleTimeout:60*time.Second}
+           log.Fatal(server.Serve(ln))
+          }
+          GO
+          cat > bundle/LEARNER_TEST_KO.md <<'MD'
+          # 중국어 AI 개인 과외선생님 V3 — 실제 학습자 발화 시험 원칙
+          
+          이 시험판은 선생님의 귀를 개발하기 위한 독립 진단 화면이며 최종 교수 엔진은 아니다.
+          - 원어민 시험과 초급 학습자 시험은 분리한다. 학습자의 성조, 발음, 억양 오류는 예상되는 교육 상황이다.
+          - 목표 문장, 실제 음성(검증된 경우), ASR 원문, 학생이 수정한 문장, 의도, 교육적 판단을 구분한다.
+          - 목표 문장과 불일치했다고 ASR 오류로 단정하지 않고, 일치했다고 발음 정확성을 인정하지 않는다.
+          - 음향 근거가 없으면 성조 및 발음 판정을 보류한다. 모델이 제공하지 않는 신뢰도는 null로 유지한다.
+          - 학습자의 자유 질문과 한국어·중국어 혼용, 망설임 및 중단을 별도 시험한다.
+          - 기존 V4.18 개발본과 회귀시험은 보존하며 이식·재검증 전까지 통합 완료로 표시하지 않는다.
+          - 개인 녹음과 교재는 공개 저장소에 업로드하지 않는다.
+          
+          ## PC 시험 예시 (정확히 읽으려 애쓰지 말고 평소대로 말하기)
+          1. 한국어 지정: 다시 설명해 주세요.
+          2. 중국어 지정: 我想学习中文。
+          3. 자동 모드: 你好。
+          4. 자동 모드: 可以가 무슨 뜻이에요?
+          5. 자동 모드: 我不知道。잠깐만요, 다시 생각해 볼게요.
+          6. 중국어 지정: 买 / 卖를 각각 말하기. 글자 인식만으로 성조 평가 금지.
+          7. 녹음 취소 후 재시도.
+          각 시험은 실제 말하려던 표현, 인식 원문, 수정 여부, 처리 시간 및 오류를 따로 기록한다.
+          개인 음성 공유는 선택 사항이며 기본 시험판에는 서버 업로드 기능이 없다.
+          MD
+          cat > bundle/START_HERE_KO.md <<'MD'
+          # V4.19.8 PC 개인 시험판
+          
+          1. ZIP 전체를 새 폴더에 압축 해제한다. runtime/ 폴더를 실행 파일과 같은 위치에 둔다.
+          2. START_PC.bat 또는 start-pc.exe를 실행한다. Windows 기본 브라우저가 열리지 않으면 Chrome/Edge에서 http://127.0.0.1:8765/trial.html 을 입력한다.
+          3. 모델 준비 / 저장 확인 버튼을 누르고 마이크 권한을 허용한 후 녹음한다.
+          4. 실행 창은 시험 중 열어 둔다. 시험 종료 시 창을 닫거나 Ctrl+C.
+          5. 별도 프로그램 설치나 API 키는 필요하지 않다. Windows 바이너리는 자체 빌드한 미서명 파일이므로 Windows 보안 경고가 나타날 수 있다. 보안 설정을 끄지 말고 파일 출처를 확인한다.
+          6. Python 3가 이미 설치되어 있다면 runtime/ 폴더에서 python -m http.server 8765 --bind 127.0.0.1 을 실행하는 대체 방법도 있다.
+          
+          개인 개발용 릴리스 초안. 공개 재배포 승인 전이며, 인터넷에 공개하지 않는다.
+          PC 로컬 전용 서버는 127.0.0.1에만 바인딩한다. 스마트폰/태블릿 공통 HTTPS 배포는 별도 단계.
+          V41907 공식 공개 음원 가상 마이크 시험 통과. 실제 사용자의 마이크와 Windows 실행은 직접 확인해야 한다.
+          브라우저 저장공간 약 256MB 및 별도 실행 폴더 공간 필요. 발음 평가·혼용 정확도·교수 엔진 통합은 미검증.
+          MD
+          printf '@echo off\r\ncd /d "%%~dp0"\r\nstart-pc.exe\r\nif errorlevel 1 pause\r\n' > bundle/START_PC.bat
+          go version
+          gofmt -w bundle/server.go
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o bundle/start-pc.exe bundle/server.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bundle/start-linux bundle/server.go
+          file bundle/start-pc.exe bundle/start-linux
+          for f in trial.js worker.js trial-sw.js; do node --check "bundle/runtime/$f"; done
+      - name: Test the real package server and microphone path in Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update; sudo apt-get install -y --no-install-recommends ffmpeg; fi
+          for lang in ko zh; do
+            curl -fsSL --retry 3 "$MODEL_ROOT/test_wavs/$lang.wav" -o "$lang.wav"
+            ffmpeg -v error -i "$lang.wav" -ar 48000 -ac 1 -c:a pcm_s16le "mic-$lang.wav"
+          done
+          npm install --no-save --package-lock=false playwright@1.55.0
+          npx playwright install --with-deps chromium
+          bundle/start-linux > server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do if curl -fsS http://127.0.0.1:8765/trial.html >/dev/null; then break; fi; sleep 1; done
+          curl -fsSI http://127.0.0.1:8765/sherpa-onnx-wasm-main-vad-asr.wasm | grep -i 'content-type: application/wasm'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: invalid.example' http://127.0.0.1:8765/trial.html)" = 403
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8765/trial.html)" = 405
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/server.go)" = 404
+          cat > mic-test.cjs <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          const path=require('node:path');
+          (async()=>{
+            for(const lang of ['ko','zh']){
+              const browser=await chromium.launch({headless:true,args:['--use-fake-ui-for-media-stream','--use-fake-device-for-media-stream','--use-file-for-fake-audio-capture='+path.resolve('mic-'+lang+'.wav')+'%noloop']});
+              try{
+                const ctx=await browser.newContext({permissions:['microphone'],serviceWorkers:'allow'});
+                const p=await ctx.newPage();
+                p.on('pageerror',e=>console.error('PAGEERROR',e));
+                p.on('console',m=>{if(m.type()==='error')console.error(m.text())});
+                await p.goto('http://127.0.0.1:8765/trial.html');
+                await p.click('#prepare');
+                await p.waitForFunction(()=>['ready','error'].includes(document.body.dataset.state),{},{timeout:300000});
+                assert.equal(await p.locator('body').getAttribute('data-state'),'ready',await p.locator('#status').innerText());
+                await p.selectOption('#mode',lang);
+                await p.click('#start');
+                await p.waitForFunction(()=>document.body.dataset.state==='recording',{},{timeout:15000});
+                await p.waitForTimeout(lang==='ko'?5200:6200);
+                await p.click('#stop');
+                await p.waitForFunction(()=>['ready','error'].includes(document.body.dataset.state),{},{timeout:120000});
+                const result=await p.evaluate(()=>window.lastResult);
+                assert.ok(result,await p.locator('#status').innerText());
+                assert.ok((lang==='ko'?/[가-힣]/u:/\p{Script=Han}/u).test(result.rawText),result.rawText);
+                assert.equal(result.requestedLanguage,lang);
+                assert.equal(result.confidence,null);
+                console.log('VIRTUAL_MIC_REAL_WASM',JSON.stringify(result));
+                await p.click('#start');
+                await p.waitForFunction(()=>document.body.dataset.state==='recording',{},{timeout:15000});
+                await p.click('#cancel');
+                await p.waitForFunction(()=>document.body.dataset.state==='ready');
+                assert.equal(await p.evaluate(()=>window.lastResult),null);
+                console.log('CANCEL_PASS',lang);
+              }finally{await browser.close()}
+            }
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+          node mic-test.cjs | tee bundle/pc-test.log
+          echo 'PACKAGED_LOOPBACK_SERVER_VIRTUAL_MIC_PASS; Linux only, Windows cross-compiled' >> "$GITHUB_STEP_SUMMARY"
+      - name: Create a single downloadable private PC package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/468578876" --jq '.draft' | grep -x true
+          rm bundle/start-linux
+          python - <<'PY'
+          import pathlib,hashlib,json,zipfile
+          root=pathlib.Path('bundle')
+          entries=[]
+          for f in sorted(root.rglob('*')):
+              if f.is_file():
+                  with f.open('rb') as stream: digest=hashlib.file_digest(stream,'sha256').hexdigest()
+                  entries.append({'path':str(f.relative_to(root)),'bytes':f.stat().st_size,'sha256':digest})
+          (root/'pc-package-manifest.json').write_text(json.dumps({'version':'4.19.8','windows':'cross-compiled, not physically tested','linux':'virtual microphone tested','files':entries},indent=2)+'\n')
+          with zipfile.ZipFile('V41908-PC-PRIVATE-TRIAL.zip','w',compression=zipfile.ZIP_DEFLATED,compresslevel=1) as z:
+              for f in sorted(root.rglob('*')):
+                  if f.is_file(): z.write(f,f.relative_to(root))
+          with zipfile.ZipFile('V41908-PC-PRIVATE-TRIAL.zip') as z: assert z.testzip() is None
+          PY
+          sha256sum V41908-PC-PRIVATE-TRIAL.zip
+          asset="V41908-PC-PRIVATE-TRIAL-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+          curl --fail --silent --show-error -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' --data-binary @V41908-PC-PRIVATE-TRIAL.zip "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/468578876/assets?name=$asset"
+          echo "PC_PRIVATE_PACKAGE_SAVED: $asset" >> "$GITHUB_STEP_SUMMARY"
