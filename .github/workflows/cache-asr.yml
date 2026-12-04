@@ -1,4 +1,4 @@
-name: V41906 preserved runtime and offline cache test
+name: V41906b preserved runtime and offline cache test
 on:
   workflow_dispatch:
 permissions:
@@ -9,6 +9,9 @@ concurrency:
 jobs:
   cache-browser:
     runs-on: ubuntu-24.04
+    # Draft release assets require access to unpublished releases.
+    permissions:
+      contents: write
     timeout-minutes: 20
     env:
       MODEL_ROOT: https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
@@ -20,7 +23,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/829973760" > runtime.zip
+          gh api "repos/$GITHUB_REPOSITORY/releases/468578876" --jq '.draft == true and any(.assets[]; .id == 829973760 and .state == "uploaded")' | grep -x true
+          curl --fail --silent --show-error --location --retry 3 --max-time 600 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/829973760" -o runtime.zip
+          test "$(stat -c %s runtime.zip)" = 170915199
           echo "$BUNDLE_SHA  runtime.zip" | sha256sum -c -
           python - <<'PY'
           import hashlib,json,pathlib,zipfile
@@ -171,7 +176,7 @@ jobs:
               const cold=await infer(false);
               const offline=await infer(true);
               assert.deepEqual(offline.outcomes.map(x=>x.text),cold.outcomes.map(x=>x.text));
-              const result={version:'4.19.6',browser:browser.version(),prepareMs,usage,cold,offline,gate:'cache reuse and identical smoke transcripts; not accuracy certification'};
+              const result={version:'4.19.6b',browser:browser.version(),prepareMs,usage,cold,offline,gate:'cache reuse and identical smoke transcripts; not accuracy certification'};
               fs.writeFileSync('cache-results.json',JSON.stringify(result,null,2));
               console.log(JSON.stringify(result,null,2));
             }finally{await browser.close()}
