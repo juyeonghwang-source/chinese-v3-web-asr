@@ -1,0 +1,167 @@
+name: V41925 SenseVoice resident memory and latency
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v41925-resident
+  cancel-in-progress: false
+jobs:
+  resident-browser:
+    runs-on: ubuntu-24.04
+    # Draft release assets require access to unpublished releases.
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    env:
+      MODEL_ROOT: https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+      BUNDLE_SHA: c1f06662fa5ea6828cdd3d1fb624115a4078339ef33b209fbb22b125f38d5c01
+    steps:
+      - name: Retrieve exact draft asset and verify every manifest entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/468578876" --jq '.draft == true and any(.assets[]; .id == 829973760 and .state == "uploaded")' | grep -x true
+          curl --fail --silent --show-error --location --retry 3 --max-time 600 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/829973760" -o runtime.zip
+          test "$(stat -c %s runtime.zip)" = 170915199
+          echo "$BUNDLE_SHA  runtime.zip" | sha256sum -c -
+          python - <<'PY'
+          import hashlib,json,pathlib,zipfile
+          root=pathlib.Path('bundle')
+          with zipfile.ZipFile('runtime.zip') as z:
+              assert z.testzip() is None
+              assert all(not pathlib.PurePosixPath(n).is_absolute() and '..' not in pathlib.PurePosixPath(n).parts for n in z.namelist())
+              z.extractall(root)
+          m=json.loads((root/'manifest.json').read_text())
+          assert str(m['run_id'])=='47245635720'
+          assert m['status']=='browser_smoke_pass_not_accuracy_certification'
+          for e in m['files']:
+              p=root/e['path']
+              assert p.stat().st_size==e['bytes'],e['path']
+              with p.open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()==e['sha256'],e['path']
+          for f in ('sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data','sherpa-onnx-asr.js'):
+              assert (root/'runtime'/f).is_file()
+          print('BUNDLE_REUSE_VERIFIED',len(m['files']))
+          PY
+          echo 'BUNDLE_REUSE_VERIFIED; no recompilation' >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare real single and dual resident recognizers
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update; sudo apt-get install -y --no-install-recommends ffmpeg; fi
+          site="$PWD/bundle/runtime"
+          for lang in ko zh; do
+            curl -fsSL --retry 3 "$MODEL_ROOT/test_wavs/$lang.wav" -o "$lang.wav"
+            ffmpeg -v error -i "$lang.wav" -ar 16000 -ac 1 -f f32le "$site/$lang.f32"
+          done
+          cat > "$site/resident.html" <<'HTML'
+          <!doctype html><meta charset="utf-8"><title>Resident recognizer test</title>
+          <script src="sherpa-onnx-asr.js"></script>
+          <script>
+          window.outcomes=[];
+          var Module={onAbort:e=>{window.failure=String(e)},onRuntimeInitialized:async()=>{
+            const pool=new Map();
+            const limit=new URLSearchParams(location.search).get('strategy')==='dual'?2:1;
+            try{
+              const fixtures={};
+              for(const lang of ['ko','zh']){
+                const r=await fetch(lang+'.f32');if(!r.ok)throw Error('fixture fetch failed');
+                fixtures[lang]=new Float32Array(await r.arrayBuffer());
+              }
+              const seq=[];
+              for(let repeat=1;repeat<=2;repeat++){
+                for(const lang of ['ko','zh']){
+                  seq.push({repeat,lang,mode:'auto',scope:'full',samples:fixtures[lang]});
+                  seq.push({repeat,lang,mode:'zh',scope:'crop',samples:fixtures[lang].slice(16000,28800)});
+                }
+              }
+              const start=performance.now();
+              for(const {repeat,lang,mode,scope,samples} of seq){
+                let initMs=0,initialized=false;
+                const t=performance.now();
+                if(!pool.has(mode)){
+                  if(pool.size===limit){
+                    const key=pool.keys().next().value;
+                    pool.get(key).free();pool.delete(key);
+                  }
+                  const r=new OfflineRecognizer({featConfig:{sampleRate:16000,featureDim:80},modelConfig:{tokens:'./tokens.txt',numThreads:1,debug:0,provider:'cpu',senseVoice:{model:'./sense-voice.onnx',language:mode,useInverseTextNormalization:0}}},Module);
+                  if(!r.handle)throw Error('recognizer init failed');
+                  pool.set(mode,r);initMs=performance.now()-t;initialized=true;
+                }
+                const r=pool.get(mode);
+                pool.delete(mode);pool.set(mode,r);
+                const s=r.createStream();
+                let text,decodeMs;
+                try{
+                  const d=performance.now();
+                  s.acceptWaveform(16000,samples);r.decode(s);
+                  const raw=r.getResult(s);text=typeof raw==='string'?raw:raw.text;
+                  decodeMs=performance.now()-d;
+                  if(typeof text!=='string')throw Error('invalid result');
+                }finally{s.free()}
+                const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',samples.buffer)),x=>x.toString(16).padStart(2,'0')).join('');
+                window.outcomes.push({repeat,lang,mode,scope,pcmSha256:hash,rawText:text,initMs,initialized,decodeMs,elapsedMs:performance.now()-t,wasmHeapBytes:Module.HEAPU8?.byteLength??null,residentCount:pool.size,teacherSubmitAllowed:false,gradingAuthorized:false,pronunciationEvidence:false,boundaryVerified:false});
+                await new Promise(r=>setTimeout(r,0));
+              }
+              window.totalMs=performance.now()-start;
+            }catch(e){window.failure=String(e.stack||e)}
+            finally{for(const r of pool.values())r.free();pool.clear();window.done=true}
+          }};
+          </script><script src="sherpa-onnx-wasm-main-vad-asr.js"></script>
+          HTML
+          npm install --no-save --package-lock=false playwright@1.55.0
+          npx playwright install --with-deps chromium
+          python -u -m http.server 8765 --bind 127.0.0.1 --directory "$site" >server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do if curl -fsS http://127.0.0.1:8765/resident.html >/dev/null; then break; fi; sleep 1; done
+          cat > resident-test.cjs <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          const fs=require('node:fs');
+          async function run(strategy){
+            const b=await chromium.launch({headless:true});
+            let timer,activeSample=null,peak=0,count=0;
+            try{
+              const cdp=await b.newBrowserCDPSession();
+              async function sample(){
+                const {processInfo}=await cdp.send('SystemInfo.getProcessInfo');
+                let rss=0,n=0;
+                for(const p of processInfo){
+                  try{
+                    const status=fs.readFileSync('/proc/'+p.id+'/status','utf8');
+                    const m=status.match(/^VmRSS:\s+(\d+) kB/m);
+                    if(m){rss+=Number(m[1])*1024;n++}
+                  }catch{}
+                }
+                if(n){peak=Math.max(peak,rss);count++}
+              }
+              timer=setInterval(()=>{
+                if(!activeSample)activeSample=sample().catch(()=>{}).finally(()=>{activeSample=null});
+              },200);
+              const p=await b.newPage();
+              p.on('pageerror',e=>console.error('PAGEERROR',String(e)));
+              await p.goto('http://127.0.0.1:8765/resident.html?strategy='+strategy,{timeout:120000});
+              await p.waitForFunction(()=>window.done||window.failure,{},{timeout:240000});
+              const result=await p.evaluate(()=>({failure:window.failure,totalMs:window.totalMs,outcomes:window.outcomes}));
+              clearInterval(timer);if(activeSample)await activeSample;
+              assert.ok(!result.failure,JSON.stringify(result));
+              assert.equal(result.outcomes.length,8);
+              const initCount=result.outcomes.filter(r=>r.initialized).length;
+              assert.equal(initCount,strategy==='dual'?2:8);
+              assert.ok(result.outcomes.every(r=>r.residentCount<=(strategy==='dual'?2:1)));
+              for(const r of result.outcomes.filter(r=>r.scope==='full'))assert.ok((r.lang==='ko'?/[가-힣]/u:/\p{Script=Han}/u).test(r.rawText));
+              return {strategy,browser:b.version(),initCount,peakSampledProcessRssSumBytes:count?peak:null,rssSampleCount:count,...result};
+            }finally{clearInterval(timer);await b.close()}
+          }
+          (async()=>{
+            const single=await run('single'),dual=await run('dual');
+            const projection=x=>x.outcomes.map(r=>[r.pcmSha256,r.mode,r.rawText]);
+            assert.deepEqual(projection(single),projection(dual));
+            console.log('V41925_RESIDENT_EVIDENCE',JSON.stringify({single,dual,rawParity:true,memoryNote:'Sampled sum of Chromium process RSS; shared pages may be counted more than once. WASM heap capacity is separate. Not mobile or accuracy certification.'}));
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+          node resident-test.cjs | tee resident-evidence.log
+          cat resident-evidence.log >> "$GITHUB_STEP_SUMMARY"
