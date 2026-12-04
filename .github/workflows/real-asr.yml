@@ -1,0 +1,141 @@
+name: V41903 real SenseVoice WASM smoke
+on:
+  push:
+    paths:
+      - '.github/workflows/real-asr.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: real-asr-smoke
+  cancel-in-progress: false
+jobs:
+  real-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MODEL_REPO: csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17
+      MODEL_REV: 2365baeacb507f821a0c8120fcee3d484dba7a07
+      MODEL_SHA: c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51
+      SHERPA_REV: f1a4ab137394009666e4e0dd18bd143c0f4bd22f
+    steps:
+      - name: Download and verify pinned official model and test audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p model
+          root="https://huggingface.co/$MODEL_REPO"
+          curl --fail --location --retry 3 --max-time 600 "$root/resolve/$MODEL_REV/model.int8.onnx" -o model/sense-voice.onnx
+          echo "$MODEL_SHA  model/sense-voice.onnx" | sha256sum -c -
+          curl --fail --location --retry 3 "https://huggingface.co/api/models/$MODEL_REPO/tree/$MODEL_REV?recursive=false&expand=true" -o model/tree.json
+          curl --fail --location --retry 3 "$root/resolve/$MODEL_REV/tokens.txt" -o model/tokens.txt
+          python - <<'PY'
+          import hashlib,json,pathlib
+          e=next(e for e in json.load(open('model/tree.json')) if e['path']=='tokens.txt')
+          b=pathlib.Path('model/tokens.txt').read_bytes()
+          assert len(b)==e['size']
+          lfs=e.get('lfs')
+          if lfs: assert hashlib.sha256(b).hexdigest()==lfs['oid']
+          else: assert hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()==e['oid']
+          print('TOKEN_SHA256',hashlib.sha256(b).hexdigest())
+          PY
+          for lang in zh ko; do
+            curl --fail --location --retry 3 "$root/resolve/$MODEL_REV/test_wavs/$lang.wav" -o "model/$lang.wav"
+            ffprobe -v error -show_entries stream=codec_name,sample_rate,channels -of json "model/$lang.wav"
+          done
+          sha256sum model/*.wav
+          du -h model/sense-voice.onnx
+          echo 'MODEL_DOWNLOAD_VERIFIED' >> "$GITHUB_STEP_SUMMARY"
+      - name: Checkout fixed official sherpa-onnx source
+        run: |
+          set -euo pipefail
+          git init sherpa
+          git -C sherpa remote add origin https://github.com/k2-fsa/sherpa-onnx.git
+          git -C sherpa fetch --depth 1 origin "$SHERPA_REV"
+          git -C sherpa checkout --detach FETCH_HEAD
+          test "$(git -C sherpa rev-parse HEAD)" = "$SHERPA_REV"
+          cat sherpa/LICENSE | head -30
+          cp model/sense-voice.onnx model/tokens.txt sherpa/wasm/vad-asr/assets/
+          curl --fail --location --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx -o sherpa/wasm/vad-asr/assets/silero_vad.onnx
+          sha256sum sherpa/wasm/vad-asr/assets/silero_vad.onnx
+          echo 'VAD official release hash recorded; independent reference hash not established.'
+      - name: Build official WASM with Emscripten 4.0.23
+        shell: bash
+        run: |
+          set -eo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+          cd emsdk
+          ./emsdk install 4.0.23
+          ./emsdk activate 4.0.23
+          source ./emsdk_env.sh
+          cd ../sherpa
+          bash build-wasm-simd-vad-asr.sh
+          cd build-wasm-simd-vad-asr/install/bin/wasm/vad-asr
+          sha256sum sherpa-onnx-asr.js sherpa-onnx-wasm-main-vad-asr.{js,wasm,data}
+          python -c "from pathlib import Path; assert Path('sherpa-onnx-wasm-main-vad-asr.wasm').open('rb').read(4)==b'\\x00asm'"
+          echo 'WASM_BUILD_VERIFIED' >> "$GITHUB_STEP_SUMMARY"
+      - name: Actual Chromium inference using official Korean and Chinese WAV
+        shell: bash
+        run: |
+          set -euo pipefail
+          site="$PWD/sherpa/build-wasm-simd-vad-asr/install/bin/wasm/vad-asr"
+          for lang in ko zh; do
+            ffmpeg -v error -i "model/$lang.wav" -ar 16000 -ac 1 -f f32le "$site/$lang.f32"
+          done
+          cat > "$site/smoke.html" <<'HTML'
+          <!doctype html><meta charset="utf-8"><title>Real ASR smoke</title>
+          <script src="sherpa-onnx-asr.js"></script>
+          <script>
+          window.outcomes=[];
+          var Module={onAbort:e=>{window.failure=String(e)},onRuntimeInitialized:async()=>{
+            try{
+              for(const mode of ['auto','ko','zh']){
+                const r=new OfflineRecognizer({featConfig:{sampleRate:16000,featureDim:80},modelConfig:{tokens:'./tokens.txt',numThreads:1,debug:0,provider:'cpu',senseVoice:{model:'./sense-voice.onnx',language:mode,useInverseTextNormalization:0}}},Module);
+                if(!r.handle)throw Error('recognizer init failed: '+mode);
+                try{
+                  for(const lang of mode==='auto'?['ko','zh']:[mode]){
+                    const response=await fetch(lang+'.f32');if(!response.ok)throw Error('audio download failed');
+                    const samples=new Float32Array(await response.arrayBuffer());
+                    const s=r.createStream();
+                    try{
+                      const t=performance.now();s.acceptWaveform(16000,samples);r.decode(s);
+                      const result=r.getResult(s);const text=typeof result==='string'?result:result.text;
+                      if(typeof text!=='string'||!text.trim())throw Error('empty recognition');
+                      window.outcomes.push({mode,lang,text,decodeMs:performance.now()-t,audioSeconds:samples.length/16000});
+                    }finally{s.free()}
+                  }
+                }finally{r.free()}
+              }
+              window.done=true;
+            }catch(e){window.failure=String(e.stack||e)}
+          }};
+          </script><script src="sherpa-onnx-wasm-main-vad-asr.js"></script>
+          HTML
+          npm install --no-save --package-lock=false playwright@1.55.0
+          npx playwright install --with-deps chromium
+          python -m http.server 8765 --bind 127.0.0.1 --directory "$site" > /tmp/asr-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          cat > smoke.cjs <<'JS'
+          const {chromium}=require('playwright');
+          (async()=>{
+            const b=await chromium.launch({headless:true});
+            try{
+              const p=await b.newPage();
+              p.on('pageerror',e=>console.error('PAGEERROR',e));
+              p.on('console',m=>{if(m.type()==='error')console.error(m.text())});
+              await p.goto('http://127.0.0.1:8765/smoke.html');
+              await p.waitForFunction(()=>window.done||window.failure,{},{timeout:240000});
+              const result=await p.evaluate(()=>({failure:window.failure,outcomes:window.outcomes}));
+              console.log(JSON.stringify(result,null,2));
+              if(result.failure||result.outcomes.length!==4)throw Error('inference incomplete');
+              for(const r of result.outcomes){
+                if(!(r.lang==='ko'?/[가-힣]/u:/\p{Script=Han}/u).test(r.text))throw Error('expected language script absent: '+r.lang);
+              }
+              console.log('REAL_BROWSER_SMOKE_PASS: script presence only, not accuracy certification');
+            }finally{await b.close()}
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+          node smoke.cjs | tee /tmp/asr-results.txt
+          echo 'REAL_BROWSER_SMOKE_PASS (not accuracy certification)' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/asr-results.txt >> "$GITHUB_STEP_SUMMARY"
