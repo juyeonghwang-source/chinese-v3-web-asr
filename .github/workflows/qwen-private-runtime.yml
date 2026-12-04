@@ -1,0 +1,192 @@
+name: V41927 preserve Qwen private PC comparison runtime
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: v41927-qwen-runtime
+  cancel-in-progress: false
+jobs:
+  qwen-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SHERPA_REV: f1a4ab137394009666e4e0dd18bd143c0f4bd22f
+      QWEN_SHA: 393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96
+      MODEL_REPO: csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17
+      MODEL_REV: 2365baeacb507f821a0c8120fcee3d484dba7a07
+    steps:
+      - name: Ensure required audio and build tools exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffprobe -version | sed -n '1p'
+          ffmpeg -version | sed -n '1p'
+          for tool in git cmake make python node npm curl; do command -v "$tool"; done
+      - name: Retrieve exact legacy Qwen package and public fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p model
+          curl -fL --retry 2 --max-time 900 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2 -o qwen.tar.bz2
+          test "$(stat -c%s qwen.tar.bz2)" = 878702423
+          echo "$QWEN_SHA  qwen.tar.bz2" | sha256sum -c -
+          python - <<'PY'
+          import tarfile
+          with tarfile.open('qwen.tar.bz2') as t:
+              t.extractall('model', filter='data')
+          PY
+          q="$(dirname "$(find model -name decoder.int8.onnx -type f -print -quit)")"
+          test -d "$q/tokenizer"
+          (
+            cd "$q"
+            sha256sum -c <<'HASH'
+          d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e  conv_frontend.onnx
+          4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771  decoder.int8.onnx
+          60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9  encoder.int8.onnx
+          8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5  tokenizer/merges.txt
+          4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c  tokenizer/tokenizer_config.json
+          ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  tokenizer/vocab.json
+          HASH
+          )
+          rm qwen.tar.bz2
+          git init sherpa
+          git -C sherpa remote add origin https://github.com/k2-fsa/sherpa-onnx.git
+          git -C sherpa fetch --depth 1 origin "$SHERPA_REV"
+          git -C sherpa checkout --detach FETCH_HEAD
+          test "$(git -C sherpa rev-parse HEAD)" = "$SHERPA_REV"
+          grep -q 'initSherpaOnnxOfflineQwen3AsrModelConfig' sherpa/wasm/asr/sherpa-onnx-asr.js
+          assets=sherpa/wasm/vad-asr/assets
+          cp "$q/"*.onnx "$assets/"
+          cp -r "$q/tokenizer" "$assets/"
+          # Build prerequisite only; Qwen uses its own tokenizer directory.
+          curl -fsSL --retry 2 "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/tokens.txt" -o "$assets/tokens.txt"
+          echo 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  sherpa/wasm/vad-asr/assets/tokens.txt' | sha256sum -c -
+          curl -fsSL --retry 2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx -o "$assets/silero_vad.onnx"
+          for lang in ko zh; do
+            curl -fsSL --retry 2 "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/test_wavs/$lang.wav" -o "model/$lang.wav"
+          done
+          du -h "$assets/"*.onnx
+          sha256sum model/*.wav
+      - name: Build official WASM with Emscripten 4.0.23
+        shell: bash
+        run: |
+          set -eo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+          cd emsdk
+          ./emsdk install 4.0.23
+          ./emsdk activate 4.0.23
+          source ./emsdk_env.sh
+          cd ../sherpa
+          bash build-wasm-simd-vad-asr.sh
+          cd build-wasm-simd-vad-asr/install/bin/wasm/vad-asr
+          sha256sum sherpa-onnx-asr.js sherpa-onnx-wasm-main-vad-asr.{js,wasm,data}
+          python -c "from pathlib import Path; assert Path('sherpa-onnx-wasm-main-vad-asr.wasm').open('rb').read(4)==b'\\x00asm'"
+          echo 'WASM_BUILD_VERIFIED' >> "$GITHUB_STEP_SUMMARY"
+      - name: Real Qwen-only Chromium inference with public audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          site="$PWD/sherpa/build-wasm-simd-vad-asr/install/bin/wasm/vad-asr"
+          for lang in ko zh; do
+            ffmpeg -v error -i "model/$lang.wav" -ar 16000 -ac 1 -f f32le "$site/$lang.f32"
+          done
+          cat > "$site/qwen.html" <<'HTML'
+          <!doctype html><meta charset="utf-8"><title>Qwen independent feasibility</title>
+          <script src="sherpa-onnx-asr.js"></script>
+          <script>
+          window.outcomes=[];
+          var Module={onAbort:e=>{window.failure=String(e)},onRuntimeInitialized:async()=>{
+            let r;
+            try {
+              const start=performance.now();
+              r=new OfflineRecognizer({featConfig:{sampleRate:16000,featureDim:128},modelConfig:{tokens:'',numThreads:1,debug:0,provider:'cpu',qwen3Asr:{convFrontend:'./conv_frontend.onnx',encoder:'./encoder.int8.onnx',decoder:'./decoder.int8.onnx',tokenizer:'./tokenizer',maxTotalLen:512,maxNewTokens:256,temperature:1e-6,topP:0.8,seed:42,hotwords:''}}},Module);
+              if(!r.handle)throw Error('Qwen initialization failed');
+              window.initMs=performance.now()-start;
+              for(const lang of ['ko','zh']){
+                const res=await fetch(lang+'.f32');if(!res.ok)throw Error('fixture fetch failed');
+                const bytes=await res.arrayBuffer(),samples=new Float32Array(bytes);
+                const pcmSha256=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
+                const s=r.createStream();
+                try{
+                  const t=performance.now();s.acceptWaveform(16000,samples);r.decode(s);
+                  const raw=r.getResult(s),text=typeof raw==='string'?raw:raw.text;
+                  if(typeof text!=='string'||!text.trim())throw Error('empty Qwen output');
+                  window.outcomes.push({lang,rawText:text,pcmSha256,audioSeconds:samples.length/16000,decodeMs:performance.now()-t,wasmHeapBytes:Module.HEAPU8?.byteLength??null,reportedLanguage:typeof raw.lang==='string'?raw.lang:null,teacherSubmitAllowed:false,gradingAuthorized:false});
+                }finally{s.free()}
+              }
+              window.done=true;
+            }catch(e){window.failure=String(e.stack||e)}finally{if(r?.handle)r.free()}
+          }};
+          </script><script src="sherpa-onnx-wasm-main-vad-asr.js"></script>
+          HTML
+          npm install --no-save --package-lock=false playwright@1.55.0
+          npx playwright install --with-deps chromium
+          python -m http.server 8765 --bind 127.0.0.1 --directory "$site" >/tmp/qwen-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          cat > qwen-smoke.cjs <<'JS'
+          const {chromium}=require('playwright');
+          (async()=>{
+            const b=await chromium.launch({headless:true});
+            try{
+              const p=await b.newPage();
+              p.on('pageerror',e=>console.error('PAGEERROR',String(e)));
+              p.on('crash',()=>console.error('PAGE_CRASH'));
+              await p.goto('http://127.0.0.1:8765/qwen.html',{timeout:180000});
+              await p.waitForFunction(()=>window.done||window.failure,{},{timeout:600000});
+              const result=await p.evaluate(()=>({failure:window.failure,initMs:window.initMs,outcomes:window.outcomes}));
+              console.log('QWEN_REAL_BROWSER_EVIDENCE',JSON.stringify(result));
+              if(result.failure||result.outcomes.length!==2)throw Error('inference incomplete');
+              for(const r of result.outcomes)if(!(r.lang==='ko'?/[가-힣]/u:/\p{Script=Han}/u).test(r.rawText))throw Error('expected script absent');
+              console.log('QWEN_REAL_BROWSER_SMOKE_PASS: not accuracy certification, heap capacity not RSS');
+            }finally{await b.close()}
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+          node qwen-smoke.cjs | tee qwen-evidence.log
+          cat qwen-evidence.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve smoke-tested runtime in unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          site="$PWD/sherpa/build-wasm-simd-vad-asr/install/bin/wasm/vad-asr"
+          mkdir -p preserved/runtime preserved/licenses
+          for f in sherpa-onnx-asr.js sherpa-onnx-wasm-main-vad-asr.js sherpa-onnx-wasm-main-vad-asr.wasm sherpa-onnx-wasm-main-vad-asr.data; do
+            test -s "$site/$f"
+            cp "$site/$f" preserved/runtime/
+          done
+          cp sherpa/LICENSE preserved/licenses/sherpa-onnx-LICENSE.txt
+          curl -fsSL --retry 3 https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/c4468bdb552ddc559e464f6081e22dd4034f2e68/LICENSE -o preserved/licenses/Qwen-LICENSE.txt
+          grep -qi 'Apache License' preserved/licenses/Qwen-LICENSE.txt
+          cp qwen-evidence.log preserved/
+          cat > preserved/README.txt <<'TXT'
+          Internal development snapshot only. Do not publish until all third-party notices and redistribution terms are reviewed.
+          Model: Alibaba Cloud Qwen3-ASR-0.6B, INT8 ONNX conversion via k2-fsa sherpa-onnx.
+          Model source: https://huggingface.co/Qwen/Qwen3-ASR-0.6B
+          Runtime: sherpa-onnx and Emscripten; build prerequisite assets include Silero VAD and SenseVoice tokens.
+          No learner audio or learner transcripts included. Public fixture smoke test is not an accuracy certification.
+          TXT
+          python - <<'PY'
+          import json,os,pathlib,hashlib,zipfile
+          p=pathlib.Path('preserved')
+          def digest(f):
+              with f.open('rb') as h: return hashlib.file_digest(h,'sha256').hexdigest()
+          files=[{'path':str(f.relative_to(p)), 'bytes':f.stat().st_size,'sha256':digest(f)} for f in sorted(p.rglob('*')) if f.is_file()]
+          manifest={'version':'4.19.27','run_id':os.environ['GITHUB_RUN_ID'],'workflow_commit':os.environ['GITHUB_SHA'],'sherpa_revision':os.environ['SHERPA_REV'],'model_sha256':os.environ['QWEN_SHA'],'emscripten':'4.0.23','status':'qwen_browser_smoke_pass_not_accuracy_certification','files':files}
+          (p/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          with zipfile.ZipFile('V41927-QWEN-WASM.zip','w',compression=zipfile.ZIP_DEFLATED,compresslevel=1) as z:
+              for f in sorted(p.rglob('*')):
+                  if f.is_file(): z.write(f,f.relative_to(p))
+          with zipfile.ZipFile('V41927-QWEN-WASM.zip') as z: assert z.testzip() is None
+          PY
+          sha256sum V41927-QWEN-WASM.zip > V41927-QWEN-WASM.zip.sha256
+          tag="v4.19.27-qwen-run-${GITHUB_RUN_ID}-attempt-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "V4.19.27 internal Qwen WASM snapshot" --notes "Private development testing. Do not publish. No learner data." V41927-QWEN-WASM.zip V41927-QWEN-WASM.zip.sha256 preserved/manifest.json
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets,url
+          cat V41927-QWEN-WASM.zip.sha256 >> "$GITHUB_STEP_SUMMARY"
