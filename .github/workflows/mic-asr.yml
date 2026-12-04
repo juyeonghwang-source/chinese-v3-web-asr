@@ -1,0 +1,241 @@
+name: V41907 microphone web trial
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v41907-mic
+  cancel-in-progress: false
+jobs:
+  mic-browser:
+    runs-on: ubuntu-24.04
+    # Draft release assets require access to unpublished releases.
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    env:
+      MODEL_ROOT: https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+      BUNDLE_SHA: c1f06662fa5ea6828cdd3d1fb624115a4078339ef33b209fbb22b125f38d5c01
+    steps:
+      - name: Retrieve exact draft asset and verify every manifest entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/468578876" --jq '.draft == true and any(.assets[]; .id == 829973760 and .state == "uploaded")' | grep -x true
+          curl --fail --silent --show-error --location --retry 3 --max-time 600 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/829973760" -o runtime.zip
+          test "$(stat -c %s runtime.zip)" = 170915199
+          echo "$BUNDLE_SHA  runtime.zip" | sha256sum -c -
+          python - <<'PY'
+          import hashlib,json,pathlib,zipfile
+          root=pathlib.Path('bundle')
+          with zipfile.ZipFile('runtime.zip') as z:
+              assert z.testzip() is None
+              assert all(not pathlib.PurePosixPath(n).is_absolute() and '..' not in pathlib.PurePosixPath(n).parts for n in z.namelist())
+              z.extractall(root)
+          m=json.loads((root/'manifest.json').read_text())
+          assert str(m['run_id'])=='47245635720'
+          assert m['status']=='browser_smoke_pass_not_accuracy_certification'
+          for e in m['files']:
+              p=root/e['path']
+              assert p.stat().st_size==e['bytes'],e['path']
+              with p.open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()==e['sha256'],e['path']
+          for f in ('sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data','sherpa-onnx-asr.js'):
+              assert (root/'runtime'/f).is_file()
+          print('BUNDLE_REUSE_VERIFIED',len(m['files']))
+          PY
+          echo 'BUNDLE_REUSE_VERIFIED; no recompilation' >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare microphone trial and public test audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          site="$PWD/bundle/runtime"
+          cat > "$site/trial.html" <<'HTML'
+          <!doctype html>
+          <html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>V3 음성인식 시험판</title>
+          <style>
+          *{box-sizing:border-box}body{margin:0;background:#f5f5f3;color:#26352f;font:16px/1.65 system-ui,sans-serif}main{max-width:620px;margin:auto;padding:24px 16px}section{background:white;padding:20px;border:1px solid #dce1dc;border-radius:16px;margin:16px 0}h1{font-size:24px;margin:0}h2{font-size:17px;margin-top:0}button,select{font:inherit;padding:12px;border:1px solid #cbd5cf;border-radius:10px;background:white;color:inherit}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button.primary{background:#27644c;color:white;border-color:#27644c}label{display:block;margin:12px 0 4px}textarea{width:100%;min-height:100px;font:inherit;padding:12px;border:1px solid #cbd5cf;border-radius:10px}small{color:#56665d}progress{width:100%}.controls{display:flex;gap:8px;flex-wrap:wrap}output{display:block;overflow-wrap:anywhere}button:focus-visible,select:focus-visible{outline:3px solid #74b99b}
+          </style>
+          <main><h1>중국어 음성인식 시험판</h1><small>V4.19.7 · SenseVoice · 기기 내부 처리 · 개발 진단용</small>
+          <section><h2>1. 음성인식 준비</h2><button class="primary" id="prepare">모델 준비 / 저장 확인</button><progress id="progress" max="6" value="0"></progress><output id="status" aria-live="polite">처음에는 약 256MB 저장 공간이 필요합니다.</output><small>인터넷 연결이 끊기거나 브라우저 저장공간이 삭제되면 다시 준비할 수 있습니다.</small></section>
+          <section><h2>2. 말하기</h2><label for="mode">인식 언어</label><select id="mode"><option value="auto">자동</option><option value="zh">중국어</option><option value="ko">한국어</option></select><p class="controls"><button id="start" class="primary" disabled>녹음 시작</button><button id="stop" disabled>녹음 종료</button><button id="cancel" disabled>취소</button></p><small>최대 30초. 음성 파일은 서버로 전송하지 않습니다.</small></section>
+          <section><h2>3. 인식 결과</h2><label for="result">원문</label><textarea readonly id="result"></textarea><label for="edit">학생 수정 문장</label><textarea id="edit"></textarea><output id="metrics"></output><small>자동 모드는 언어 혼용 정확도를 보장하지 않습니다. 인식 문장은 발음 점수가 아닙니다.</small></section>
+          <script src="trial.js"></script></main></html>
+          HTML
+          cat > "$site/trial.js" <<'JS'
+          'use strict';
+          const el=id=>document.getElementById(id);
+          let state='idle',worker=null,media=null,rec=null,ctx=null,timer=null,seq=0,active=null,discard=false,limitTimer=null;
+          function ui(s,msg){state=s;el('status').textContent=msg;el('prepare').disabled=!['idle','ready','error'].includes(s);el('start').disabled=s!=='ready';el('mode').disabled=!['idle','ready','error'].includes(s);el('stop').disabled=s!=='recording';el('cancel').disabled=s!=='recording';document.body.dataset.state=s}
+          function cleanup(){clearTimeout(timer);if(media)media.getTracks().forEach(t=>t.stop());media=null;if(ctx){ctx.close().catch(()=>{});ctx=null}rec=null;}
+          function fail(e){clearTimeout(limitTimer);active=null;cleanup();if(worker){worker.terminate();worker=null}ui('error',String(e)+' · 모델 준비 버튼으로 다시 시도하세요.')}
+          el('prepare').onclick=async()=>{
+           if(!['idle','ready','error'].includes(state))return;
+           if(worker){worker.terminate();worker=null}ui('preparing','모델 및 저장 상태 확인 중…');
+           try{
+           if(!isSecureContext||!('serviceWorker'in navigator)||!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)throw Error('HTTPS 또는 localhost 및 호환 브라우저가 필요합니다');
+           await navigator.serviceWorker.register('trial-sw.js');
+           const reg=await navigator.serviceWorker.ready;
+           await new Promise((resolve,reject)=>{const ch=new MessageChannel();const t=setTimeout(()=>{ch.port1.close();reject(Error('모델 준비 시간 초과'))},300000);
+           ch.port1.onmessage=e=>{const x=e.data;if(x.progress){el('progress').max=x.total;el('progress').value=x.progress;el('status').textContent='모델 준비 '+x.progress+'/'+x.total;return}clearTimeout(t);ch.port1.close();x.ok?resolve():reject(Error(x.error))};reg.active.postMessage('prepare',[ch.port2])});
+           if(!navigator.serviceWorker.controller)await new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error('캐시 제어 준비 실패')),10000);navigator.serviceWorker.addEventListener('controllerchange',()=>{clearTimeout(t);resolve()},{once:true});if(navigator.serviceWorker.controller){clearTimeout(t);resolve()}});
+           worker=new Worker('worker.js');
+           limitTimer=setTimeout(()=>fail('엔진 초기화 시간 초과'),180000);
+           worker.onerror=e=>fail(e.message);
+           worker.onmessage=e=>{const x=e.data;if(x.type==='ready'&&state==='preparing'){clearTimeout(limitTimer);ui('ready','준비 완료 · 녹음을 시작하세요.');return}
+           if(x.type==='fatal'){fail(x.error);return}
+           if(!active||x.id!==active)return;
+           clearTimeout(limitTimer);active=null;
+           if(x.type==='error'){ui('ready',x.error+' · 다시 녹음하세요.');return}
+           if(x.type==='result'){el('result').value=x.rawText;el('edit').value=x.rawText;el('metrics').textContent='음성 '+x.audioSeconds.toFixed(2)+'초 · 인식 '+(x.decodeMs/1000).toFixed(3)+'초 · 초기화 '+(x.initMs/1000).toFixed(3)+'초';window.lastResult=x;ui('ready','인식 완료 · 필요하면 수정하세요.')}
+           };
+           }catch(e){fail(e)}
+          };
+          el('start').onclick=async()=>{
+           if(state!=='ready')return;ui('opening','마이크 권한 확인 중…');discard=false;el('result').value='';el('edit').value='';el('metrics').textContent='';window.lastResult=null;
+           try{const AudioCtor=window.AudioContext||window.webkitAudioContext;ctx=new AudioCtor();await ctx.resume();
+           media=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true},video:false});
+           const chunks=[];rec=new MediaRecorder(media);const mode=el('mode').value;
+           rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+           rec.onerror=e=>fail(e.error||'녹음 오류');
+           rec.onstop=async()=>{if(discard){cleanup();ui('ready','녹음 취소');return}
+           ui('decoding','음성 변환 및 인식 중…');
+           try{const blob=new Blob(chunks,{type:rec.mimeType});if(!blob.size)throw Error('빈 녹음');
+           const audio=await ctx.decodeAudioData(await blob.arrayBuffer());
+           const n=Math.min(480000,Math.round(audio.duration*16000));if(n<1600)throw Error('녹음이 너무 짧습니다');
+           const OfflineCtor=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+           const off=new OfflineCtor(1,n,16000);const src=off.createBufferSource();src.buffer=audio;src.connect(off.destination);src.start();const buf=await off.startRendering();
+           const pcm=new Float32Array(buf.getChannelData(0));cleanup();active=++seq;limitTimer=setTimeout(()=>fail('인식 시간 초과'),90000);worker.postMessage({id:active,mode,samples:pcm},[pcm.buffer]);
+           }catch(e){cleanup();ui('ready',String(e)+' · 다시 녹음하세요.')}
+           };
+           rec.start();ui('recording','녹음 중 · 종료 버튼을 누르세요.');timer=setTimeout(()=>{if(rec?.state==='recording')rec.stop()},30000);
+           }catch(e){cleanup();ui('ready',String(e)+' · 마이크 권한을 확인하세요.')}
+          };
+          el('stop').onclick=()=>{if(rec?.state==='recording'){clearTimeout(timer);ui('decoding','녹음 종료 중…');rec.stop();media?.getTracks().forEach(t=>t.stop())}};
+          el('cancel').onclick=()=>{if(rec?.state==='recording'){discard=true;clearTimeout(timer);ui('decoding','취소 중…');rec.stop();media?.getTracks().forEach(t=>t.stop())}};
+          window.addEventListener('pagehide',()=>{cleanup();worker?.terminate()});
+          ui('idle','모델 준비 버튼을 눌러 주세요.');
+          JS
+          cat > "$site/worker.js" <<'JS'
+          'use strict';
+          let engine=null,currentMode=null,busy=false,failed=false;
+          var Module={onAbort:e=>{failed=true;postMessage({type:'fatal',error:String(e)})},onRuntimeInitialized:()=>postMessage({type:'ready'})};
+          try{importScripts('sherpa-onnx-asr.js','sherpa-onnx-wasm-main-vad-asr.js')}catch(e){failed=true;postMessage({type:'fatal',error:String(e)})}
+          onmessage=e=>{
+           const {id,mode,samples}=e.data;
+           if(failed||busy){postMessage({type:'error',id,error:'engine unavailable or busy'});return}
+           busy=true;let stream;
+           try{
+            if(!['auto','ko','zh'].includes(mode)||!(samples instanceof Float32Array)||samples.length===0||samples.length>480000)throw Error('invalid request');
+            const t=performance.now();
+            if(mode!==currentMode||!engine){
+             if(engine){engine.free();engine=null;currentMode=null}
+             engine=new OfflineRecognizer({featConfig:{sampleRate:16000,featureDim:80},modelConfig:{tokens:'./tokens.txt',numThreads:1,debug:0,provider:'cpu',senseVoice:{model:'./sense-voice.onnx',language:mode,useInverseTextNormalization:0}}},Module);
+             if(!engine.handle){engine=null;throw Error('recognizer initialization failed')}
+             currentMode=mode;
+            }
+            const initMs=performance.now()-t;
+            stream=engine.createStream();const begin=performance.now();
+            stream.acceptWaveform(16000,samples);engine.decode(stream);
+            const raw=engine.getResult(stream);
+            const rawText=typeof raw==='string'?raw:raw.text;
+            if(typeof rawText!=='string'||!rawText.trim())throw Error('no speech recognized');
+            postMessage({type:'result',id,rawText,requestedLanguage:mode,detectedLanguage:null,confidence:null,initMs,decodeMs:performance.now()-begin,audioSeconds:samples.length/16000});
+           }catch(e){postMessage({type:'error',id,error:String(e)})}finally{if(stream)stream.free();busy=false}
+          };
+          JS
+          cat > "$site/trial-sw.js" <<'JS'
+          const CACHE='v3-trial-v41907-c1f06662';
+          const FILES=['trial.html','trial.js','worker.js','sherpa-onnx-asr.js','sherpa-onnx-wasm-main-vad-asr.js','sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data'].map(x=>new URL(x,self.registration.scope).href);
+          self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));
+          self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+          self.addEventListener('message',e=>{
+           if(e.data!=='prepare'||!e.ports[0])return;const port=e.ports[0];
+           e.waitUntil((async()=>{try{const c=await caches.open(CACHE);let count=0;
+           for(const url of FILES){if(!await c.match(url)){const res=await fetch(url,{cache:'no-store'});if(!res.ok||res.status!==200)throw Error('download failed: '+url);await c.put(url,res)}port.postMessage({progress:++count,total:FILES.length})}
+           port.postMessage({ok:true});}catch(err){await caches.delete(CACHE);port.postMessage({ok:false,error:String(err)})}})());
+          });
+          self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&FILES.includes(e.request.url))e.respondWith((async()=>{const c=await caches.open(CACHE);return (await c.match(e.request.url))||fetch(e.request)})())});
+          JS
+          node --check "$site/trial.js"
+          node --check "$site/worker.js"
+          node --check "$site/trial-sw.js"
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update; sudo apt-get install -y --no-install-recommends ffmpeg; fi
+          for lang in ko zh; do
+            curl -fsSL --retry 3 "$MODEL_ROOT/test_wavs/$lang.wav" -o "$lang.wav"
+            ffmpeg -v error -i "$lang.wav" -ar 48000 -ac 1 -c:a pcm_s16le "mic-$lang.wav"
+          done
+          npm install --no-save --package-lock=false playwright@1.55.0
+          npx playwright install --with-deps chromium
+      - name: Real browser microphone pipeline with public WAV as virtual microphone
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u -m http.server 8765 --bind 127.0.0.1 --directory bundle/runtime > server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do if curl -fsS http://127.0.0.1:8765/trial.html >/dev/null; then break; fi; sleep 1; done
+          cat > mic-test.cjs <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          const path=require('node:path');
+          (async()=>{
+            for(const lang of ['ko','zh']){
+              const browser=await chromium.launch({headless:true,args:['--use-fake-ui-for-media-stream','--use-fake-device-for-media-stream','--use-file-for-fake-audio-capture='+path.resolve('mic-'+lang+'.wav')+'%noloop']});
+              try{
+                const ctx=await browser.newContext({permissions:['microphone'],serviceWorkers:'allow'});
+                const p=await ctx.newPage();
+                p.on('pageerror',e=>console.error('PAGEERROR',e));
+                p.on('console',m=>{if(m.type()==='error')console.error(m.text())});
+                await p.goto('http://127.0.0.1:8765/trial.html');
+                await p.click('#prepare');
+                await p.waitForFunction(()=>['ready','error'].includes(document.body.dataset.state),{},{timeout:300000});
+                assert.equal(await p.locator('body').getAttribute('data-state'),'ready',await p.locator('#status').innerText());
+                await p.selectOption('#mode',lang);
+                await p.click('#start');
+                await p.waitForFunction(()=>document.body.dataset.state==='recording',{},{timeout:15000});
+                await p.waitForTimeout(lang==='ko'?5200:6200);
+                await p.click('#stop');
+                await p.waitForFunction(()=>['ready','error'].includes(document.body.dataset.state),{},{timeout:120000});
+                const result=await p.evaluate(()=>window.lastResult);
+                assert.ok(result,await p.locator('#status').innerText());
+                assert.ok((lang==='ko'?/[가-힣]/u:/\p{Script=Han}/u).test(result.rawText),result.rawText);
+                assert.equal(result.requestedLanguage,lang);
+                assert.equal(result.confidence,null);
+                console.log('VIRTUAL_MIC_REAL_WASM',JSON.stringify(result));
+                await p.click('#start');
+                await p.waitForFunction(()=>document.body.dataset.state==='recording',{},{timeout:15000});
+                await p.click('#cancel');
+                await p.waitForFunction(()=>document.body.dataset.state==='ready');
+                assert.equal(await p.evaluate(()=>window.lastResult),null);
+                console.log('CANCEL_PASS',lang);
+              }finally{await browser.close()}
+            }
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+          node mic-test.cjs | tee mic-results.log
+          echo 'VIRTUAL_MIC_PIPELINE_PASS; real ASR, virtual audio input; physical devices untested' >> "$GITHUB_STEP_SUMMARY"
+          cat mic-results.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Save small trial overlay to existing draft only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/468578876" --jq '.draft' | grep -x true
+          python - <<'PY'
+          from pathlib import Path
+          import zipfile
+          root=Path('bundle/runtime')
+          with zipfile.ZipFile('mic-trial-v41907.zip','w',compression=zipfile.ZIP_DEFLATED) as z:
+              for f in ('trial.html','trial.js','worker.js','trial-sw.js'):
+                  z.write(root/f,f)
+              z.write('mic-results.log','mic-results.log')
+              z.writestr('README.txt','Extract these files into the verified V41905 runtime directory. Serve trial.html using localhost or HTTPS. Development only; no public distribution approval. Virtual microphone test only.\n')
+          with zipfile.ZipFile('mic-trial-v41907.zip') as z: assert z.testzip() is None
+          PY
+          asset="mic-trial-v41907-run-$GITHUB_RUN_ID-attempt-$GITHUB_RUN_ATTEMPT.zip"
+          curl --fail --silent --show-error -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' --data-binary @mic-trial-v41907.zip "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/468578876/assets?name=$asset"
+          echo "TRIAL_OVERLAY_SAVED: $asset" >> "$GITHUB_STEP_SUMMARY"
