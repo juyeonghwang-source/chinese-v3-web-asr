@@ -1,4 +1,4 @@
-name: V41903 real SenseVoice WASM smoke
+name: V41904 real SenseVoice WASM smoke
 on:
   push:
     paths:
@@ -19,6 +19,17 @@ jobs:
       MODEL_SHA: c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51
       SHERPA_REV: f1a4ab137394009666e4e0dd18bd143c0f4bd22f
     steps:
+      - name: Ensure required audio and build tools exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffprobe -version | sed -n '1p'
+          ffmpeg -version | sed -n '1p'
+          for tool in git cmake make python node npm curl; do command -v "$tool"; done
       - name: Download and verify pinned official model and test audio
         shell: bash
         run: |
@@ -54,7 +65,7 @@ jobs:
           git -C sherpa fetch --depth 1 origin "$SHERPA_REV"
           git -C sherpa checkout --detach FETCH_HEAD
           test "$(git -C sherpa rev-parse HEAD)" = "$SHERPA_REV"
-          cat sherpa/LICENSE | head -30
+          sed -n '1,30p' sherpa/LICENSE
           cp model/sense-voice.onnx model/tokens.txt sherpa/wasm/vad-asr/assets/
           curl --fail --location --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx -o sherpa/wasm/vad-asr/assets/silero_vad.onnx
           sha256sum sherpa/wasm/vad-asr/assets/silero_vad.onnx
@@ -124,7 +135,7 @@ jobs:
               const p=await b.newPage();
               p.on('pageerror',e=>console.error('PAGEERROR',e));
               p.on('console',m=>{if(m.type()==='error')console.error(m.text())});
-              await p.goto('http://127.0.0.1:8765/smoke.html');
+              await p.goto('http://127.0.0.1:8765/smoke.html',{timeout:120000});
               await p.waitForFunction(()=>window.done||window.failure,{},{timeout:240000});
               const result=await p.evaluate(()=>({failure:window.failure,outcomes:window.outcomes}));
               console.log(JSON.stringify(result,null,2));
