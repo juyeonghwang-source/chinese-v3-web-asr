@@ -1,0 +1,190 @@
+name: V41906 preserved runtime and offline cache test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v41906-cache
+  cancel-in-progress: false
+jobs:
+  cache-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MODEL_ROOT: https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+      BUNDLE_SHA: c1f06662fa5ea6828cdd3d1fb624115a4078339ef33b209fbb22b125f38d5c01
+    steps:
+      - name: Retrieve exact draft asset and verify every manifest entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/829973760" > runtime.zip
+          echo "$BUNDLE_SHA  runtime.zip" | sha256sum -c -
+          python - <<'PY'
+          import hashlib,json,pathlib,zipfile
+          root=pathlib.Path('bundle')
+          with zipfile.ZipFile('runtime.zip') as z:
+              assert z.testzip() is None
+              assert all(not pathlib.PurePosixPath(n).is_absolute() and '..' not in pathlib.PurePosixPath(n).parts for n in z.namelist())
+              z.extractall(root)
+          m=json.loads((root/'manifest.json').read_text())
+          assert str(m['run_id'])=='47245635720'
+          assert m['status']=='browser_smoke_pass_not_accuracy_certification'
+          for e in m['files']:
+              p=root/e['path']
+              assert p.stat().st_size==e['bytes'],e['path']
+              with p.open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()==e['sha256'],e['path']
+          for f in ('sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data','sherpa-onnx-asr.js'):
+              assert (root/'runtime'/f).is_file()
+          print('BUNDLE_REUSE_VERIFIED',len(m['files']))
+          PY
+          echo 'BUNDLE_REUSE_VERIFIED; no recompilation' >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare cache-only test using public sample audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update; sudo apt-get install -y --no-install-recommends ffmpeg; fi
+          site="$PWD/bundle/runtime"
+          for lang in ko zh; do
+            curl -fsSL --retry 3 "$MODEL_ROOT/test_wavs/$lang.wav" -o "$lang.wav"
+            ffmpeg -v error -i "$lang.wav" -ar 16000 -ac 1 -f f32le "$site/$lang.f32"
+          done
+          cat > "$site/smoke.html" <<'HTML'
+          <!doctype html><meta charset="utf-8"><title>Real ASR smoke</title>
+          <script src="sherpa-onnx-asr.js"></script>
+          <script>
+          window.outcomes=[];
+          var Module={onAbort:e=>{window.failure=String(e)},onRuntimeInitialized:async()=>{
+            try{
+              for(const mode of ['auto','ko','zh']){
+                const initStart=performance.now();
+                const r=new OfflineRecognizer({featConfig:{sampleRate:16000,featureDim:80},modelConfig:{tokens:'./tokens.txt',numThreads:1,debug:0,provider:'cpu',senseVoice:{model:'./sense-voice.onnx',language:mode,useInverseTextNormalization:0}}},Module);
+                const initMs=performance.now()-initStart;
+                if(!r.handle)throw Error('recognizer init failed: '+mode);
+                try{
+                  for(const lang of mode==='auto'?['ko','zh']:[mode]){
+                    const response=await fetch(lang+'.f32');if(!response.ok)throw Error('audio download failed');
+                    const samples=new Float32Array(await response.arrayBuffer());
+                    const s=r.createStream();
+                    try{
+                      const t=performance.now();s.acceptWaveform(16000,samples);r.decode(s);
+                      const result=r.getResult(s);const text=typeof result==='string'?result:result.text;
+                      if(typeof text!=='string'||!text.trim())throw Error('empty recognition');
+                      window.outcomes.push({mode,lang,text,initMs,decodeMs:performance.now()-t,audioSeconds:samples.length/16000});
+                    }finally{s.free()}
+                  }
+                }finally{r.free()}
+              }
+              window.done=true;
+            }catch(e){window.failure=String(e.stack||e)}
+          }};
+          </script><script src="sherpa-onnx-wasm-main-vad-asr.js"></script>
+          HTML
+          cat > "$site/sw.js" <<'JS'
+          const CACHE='sensevoice-v41906-c1f06662';
+          const FILES=['smoke.html','sherpa-onnx-asr.js','sherpa-onnx-wasm-main-vad-asr.js','sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data','ko.f32','zh.f32'].map(x=>new URL(x,self.registration.scope).href);
+          self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));
+          self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+          self.addEventListener('message',e=>{
+            if(e.data!=='prepare'||!e.ports[0])return;
+            const port=e.ports[0];
+            e.waitUntil((async()=>{
+              try{
+                const c=await caches.open(CACHE);
+                for(const url of FILES){
+                  if(await c.match(url))continue;
+                  const res=await fetch(url,{cache:'no-store'});
+                  if(!res.ok||res.status!==200)throw Error('fetch failed '+url+' '+res.status);
+                  await c.put(url,res);
+                }
+                if((await c.keys()).length!==FILES.length)throw Error('cache incomplete');
+                port.postMessage({ok:true,files:FILES.length});
+              }catch(err){await caches.delete(CACHE);port.postMessage({ok:false,error:String(err)})}
+            })());
+          });
+          self.addEventListener('fetch',e=>{
+            if(e.request.method!=='GET'||!FILES.includes(e.request.url))return;
+            e.respondWith((async()=>{
+              const c=await caches.open(CACHE);
+              const hit=await c.match(e.request.url);
+              return hit||fetch(e.request);
+            })());
+          });
+          JS
+          cat > "$site/prepare.html" <<'HTML'
+          <!doctype html><meta charset="utf-8"><title>Cache test preparation</title>
+          <script>
+          window.prepare=async()=>{
+            await navigator.serviceWorker.register('sw.js');
+            const reg=await navigator.serviceWorker.ready;
+            const channel=new MessageChannel();
+            return await new Promise((resolve,reject)=>{
+              channel.port1.onmessage=e=>resolve(e.data);
+              channel.port1.onmessageerror=reject;
+              reg.active.postMessage('prepare',[channel.port2]);
+            });
+          };
+          </script>
+          HTML
+          npm install --no-save --package-lock=false playwright@1.55.0
+          npx playwright install --with-deps chromium
+      - name: Real Chromium cold cache and offline reload
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u -m http.server 8765 --bind 127.0.0.1 --directory bundle/runtime > server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do if curl -fsS http://127.0.0.1:8765/prepare.html >/dev/null; then break; fi; sleep 1; done
+          cat > cache-test.cjs <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          const fs=require('node:fs');
+          const {performance}=require('node:perf_hooks');
+          (async()=>{
+            const browser=await chromium.launch({headless:true});
+            try{
+              const ctx=await browser.newContext({serviceWorkers:'allow'});
+              const p=await ctx.newPage();
+              p.on('pageerror',e=>console.error('PAGEERROR',e));
+              await p.goto('http://127.0.0.1:8765/prepare.html');
+              const start=performance.now();
+              const prep=await p.evaluate(()=>Promise.race([window.prepare(),new Promise((_,reject)=>setTimeout(()=>reject(Error('cache timeout')),180000))]));
+              assert.equal(prep.ok,true,JSON.stringify(prep));
+              assert.equal(prep.files,7);
+              const prepareMs=performance.now()-start;
+              const usage=await p.evaluate(async()=>await navigator.storage.estimate());
+              async function infer(offline){
+                await ctx.setOffline(offline);
+                const t=performance.now();
+                await p.goto('http://127.0.0.1:8765/smoke.html',{timeout:120000});
+                await p.waitForFunction(()=>window.done||window.failure,{},{timeout:240000});
+                const result=await p.evaluate(()=>({failure:window.failure,outcomes:window.outcomes,controlled:!!navigator.serviceWorker.controller}));
+                assert.ok(!result.failure,JSON.stringify(result));
+                assert.ok(result.controlled,'service worker not controlling page');
+                assert.equal(result.outcomes.length,4);
+                for(const r of result.outcomes)assert.ok((r.lang==='ko'?/[가-힣]/u:/\p{Script=Han}/u).test(r.text),r.text);
+                return {offline,totalMs:performance.now()-t,outcomes:result.outcomes};
+              }
+              const cold=await infer(false);
+              const offline=await infer(true);
+              assert.deepEqual(offline.outcomes.map(x=>x.text),cold.outcomes.map(x=>x.text));
+              const result={version:'4.19.6',browser:browser.version(),prepareMs,usage,cold,offline,gate:'cache reuse and identical smoke transcripts; not accuracy certification'};
+              fs.writeFileSync('cache-results.json',JSON.stringify(result,null,2));
+              console.log(JSON.stringify(result,null,2));
+            }finally{await browser.close()}
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+          node cache-test.cjs
+          python - <<'PY'
+          from pathlib import Path
+          lines=Path('server.log').read_text().splitlines()
+          for ext in ('wasm','data'):
+              matches=[l for l in lines if f'GET /sherpa-onnx-wasm-main-vad-asr.{ext} HTTP/' in l and ' 200 ' in l]
+              assert len(matches)==1,(ext,matches)
+          print('ONE_NETWORK_REQUEST_PER_LARGE_ASSET')
+          PY
+          echo 'REAL_OFFLINE_CACHE_SMOKE_PASS; no runtime rebuild' >> "$GITHUB_STEP_SUMMARY"
+          cat cache-results.json >> "$GITHUB_STEP_SUMMARY"
