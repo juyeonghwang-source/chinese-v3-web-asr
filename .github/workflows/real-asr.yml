@@ -1,8 +1,5 @@
-name: V41904 real SenseVoice WASM smoke
+name: V41905 real SenseVoice WASM preservation
 on:
-  push:
-    paths:
-      - '.github/workflows/real-asr.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,6 +9,8 @@ concurrency:
 jobs:
   real-browser:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     timeout-minutes: 45
     env:
       MODEL_REPO: csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17
@@ -101,7 +100,9 @@ jobs:
           var Module={onAbort:e=>{window.failure=String(e)},onRuntimeInitialized:async()=>{
             try{
               for(const mode of ['auto','ko','zh']){
+                const initStart=performance.now();
                 const r=new OfflineRecognizer({featConfig:{sampleRate:16000,featureDim:80},modelConfig:{tokens:'./tokens.txt',numThreads:1,debug:0,provider:'cpu',senseVoice:{model:'./sense-voice.onnx',language:mode,useInverseTextNormalization:0}}},Module);
+                const initMs=performance.now()-initStart;
                 if(!r.handle)throw Error('recognizer init failed: '+mode);
                 try{
                   for(const lang of mode==='auto'?['ko','zh']:[mode]){
@@ -112,7 +113,7 @@ jobs:
                       const t=performance.now();s.acceptWaveform(16000,samples);r.decode(s);
                       const result=r.getResult(s);const text=typeof result==='string'?result:result.text;
                       if(typeof text!=='string'||!text.trim())throw Error('empty recognition');
-                      window.outcomes.push({mode,lang,text,decodeMs:performance.now()-t,audioSeconds:samples.length/16000});
+                      window.outcomes.push({mode,lang,text,initMs,decodeMs:performance.now()-t,audioSeconds:samples.length/16000});
                     }finally{s.free()}
                   }
                 }finally{r.free()}
@@ -143,6 +144,7 @@ jobs:
               for(const r of result.outcomes){
                 if(!(r.lang==='ko'?/[가-힣]/u:/\p{Script=Han}/u).test(r.text))throw Error('expected language script absent: '+r.lang);
               }
+              require('node:fs').writeFileSync('asr-results.json',JSON.stringify({schemaVersion:1,gate:'script-presence-only',browserVersion:b.version(),outcomes:result.outcomes},null,2)+'\n');
               console.log('REAL_BROWSER_SMOKE_PASS: script presence only, not accuracy certification');
             }finally{await b.close()}
           })().catch(e=>{console.error(e);process.exit(1)});
@@ -150,3 +152,56 @@ jobs:
           node smoke.cjs | tee /tmp/asr-results.txt
           echo 'REAL_BROWSER_SMOKE_PASS (not accuracy certification)' >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/asr-results.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve verified runtime and evidence in a draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          site="$PWD/sherpa/build-wasm-simd-vad-asr/install/bin/wasm/vad-asr"
+          mkdir -p preserved/runtime preserved/licenses
+          for f in sherpa-onnx-asr.js sherpa-onnx-vad.js sherpa-onnx-wasm-main-vad-asr.js sherpa-onnx-wasm-main-vad-asr.wasm sherpa-onnx-wasm-main-vad-asr.data index.html app-vad-asr.js; do
+            test -s "$site/$f"
+            cp "$site/$f" preserved/runtime/
+          done
+          cp sherpa/LICENSE preserved/licenses/sherpa-onnx-LICENSE.txt
+          curl -fsSL --retry 3 "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/LICENSE" -o preserved/licenses/model-source-LICENSE.txt
+          curl -fsSL --retry 3 https://huggingface.co/FunAudioLLM/SenseVoiceSmall/resolve/main/LICENSE -o preserved/licenses/SenseVoiceSmall-LICENSE.txt
+          cp asr-results.json preserved/
+          cp /tmp/asr-results.txt preserved/browser-test.log
+          sha256sum model/sense-voice.onnx model/tokens.txt model/ko.wav model/zh.wav sherpa/wasm/vad-asr/assets/silero_vad.onnx > preserved/source-inputs.sha256
+          python - <<'PY'
+          import json,os,pathlib,hashlib
+          p=pathlib.Path('preserved')
+          files=[{'path':str(f.relative_to(p)), 'bytes':f.stat().st_size,'sha256':hashlib.file_digest(f.open('rb'),'sha256').hexdigest()} for f in sorted(p.rglob('*')) if f.is_file()]
+          manifest={'version':'4.19.5','run_id':os.environ['GITHUB_RUN_ID'],'workflow_commit':os.environ['GITHUB_SHA'],'sherpa_revision':os.environ['SHERPA_REV'],'model_repository':os.environ['MODEL_REPO'],'model_revision':os.environ['MODEL_REV'],'model_sha256':os.environ['MODEL_SHA'],'emscripten':'4.0.23','status':'browser_smoke_pass_not_accuracy_certification','files':files}
+          (p/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          PY
+          cat > preserved/README.txt <<'TXT'
+          INTERNAL DEVELOPMENT SNAPSHOT - NOT APPROVED FOR PUBLIC DISTRIBUTION.
+          SenseVoiceSmall: Alibaba / FunAudioLLM / FunASR.
+          INT8 ONNX conversion and WASM: k2-fsa sherpa-onnx contributors.
+          Silero VAD: Silero Team. Third-party notices and exact redistribution terms still require review.
+          Runtime was rebuilt and tested using the recorded workflow.
+          Use a local HTTP server serving runtime/; do not open index.html as file://.
+          Only public upstream sample audio was tested. Audio files are not in this bundle.
+          No accuracy, mobile compatibility, or production readiness certification is implied.
+          TXT
+          python - <<'PY'
+          import pathlib,zipfile
+          p=pathlib.Path('preserved')
+          with zipfile.ZipFile('sensevoice-wasm-v41905.zip','w',compression=zipfile.ZIP_DEFLATED,compresslevel=1) as z:
+              for f in sorted(p.rglob('*')):
+                  if f.is_file(): z.write(f,f.relative_to(p))
+          with zipfile.ZipFile('sensevoice-wasm-v41905.zip') as z:
+              assert z.testzip() is None
+              assert 'runtime/sherpa-onnx-wasm-main-vad-asr.wasm' in z.namelist()
+              assert 'runtime/sherpa-onnx-wasm-main-vad-asr.data' in z.namelist()
+          PY
+          sha256sum sensevoice-wasm-v41905.zip > sensevoice-wasm-v41905.zip.sha256
+          cat sensevoice-wasm-v41905.zip.sha256
+          tag="v4.19.5-run-${GITHUB_RUN_ID}-attempt-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" --repo "$GH_REPO" --target "$GITHUB_SHA" --draft --title "V4.19.5 internal WASM snapshot" --notes "Development snapshot. Do not publish before third-party redistribution review. Browser smoke only." sensevoice-wasm-v41905.zip sensevoice-wasm-v41905.zip.sha256 preserved/asr-results.json preserved/manifest.json
+          gh release view "$tag" --repo "$GH_REPO" --json isDraft,assets,url
+          echo "DRAFT_SNAPSHOT_CREATED: $tag" >> "$GITHUB_STEP_SUMMARY"
