@@ -1,0 +1,198 @@
+name: V41937 actual runtime cache and restart
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v41937-real-cache
+  cancel-in-progress: false
+jobs:
+  real-cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      BUNDLE_SHA: b7cb2409bef6f693203412d99987843ca90caa0b70fc20ffcdcbb2a917b0a64f
+      MODEL_ROOT: https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+    steps:
+      - name: Retrieve and verify existing unpublished runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/468578876" --jq '.draft == true and any(.assets[]; .id == 830033769 and .state == "uploaded")' | grep -x true
+          curl -fsSL --retry 3 --max-time 600 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/830033769" -o runtime.zip
+          test "$(stat -c %s runtime.zip)" = 175925143
+          echo "$BUNDLE_SHA  runtime.zip" | sha256sum -c -
+          python - <<'PY'
+          import hashlib,json,pathlib,zipfile
+          p=pathlib.Path('site/sense');p.mkdir(parents=True)
+          with zipfile.ZipFile('runtime.zip') as z:
+              assert z.testzip() is None
+              m=json.loads(z.read('pc-package-manifest.json'))
+              assert m['version']=='4.19.8'
+              for f in m['files']:
+                  name=f['path'];assert not pathlib.PurePosixPath(name).is_absolute() and '..' not in pathlib.PurePosixPath(name).parts
+                  with z.open(name) as h: assert hashlib.file_digest(h,'sha256').hexdigest()==f['sha256'],name
+                  assert z.getinfo(name).file_size==f['bytes'],name
+              for n in ['sherpa-onnx-asr.js','sherpa-onnx-wasm-main-vad-asr.js','sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data']:
+                  with z.open('runtime/'+n) as a,(p/n).open('wb') as b:
+                      import shutil
+                      shutil.copyfileobj(a,b)
+          print('V41908 exact runtime verified')
+          PY
+      - name: Install exact V41936 cache modules and public test harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > site/mobile-cache-core.js <<'SOURCE'
+          'use strict';
+          // Runtime-only cache. Fixed-size hash chunks, no full model arrayBuffer().
+          (function(root){
+          const EXPECTED=['sense/sherpa-onnx-asr.js','sense/sherpa-onnx-wasm-main-vad-asr.js','sense/sherpa-onnx-wasm-main-vad-asr.wasm','sense/sherpa-onnx-wasm-main-vad-asr.data'];
+          const hex=/^[a-f0-9]{64}$/;
+          function validate(m){if(m?.schema!=='V41931_RUNTIME_MANIFEST'||!hex.test(m.version)||m.chunkBytes!==1048576||!Array.isArray(m.files)||m.files.length!==4||!EXPECTED.every((n,i)=>m.files[i].path===n)||(!m.fixtureOnly&&m.archiveSha256!=='b7cb2409bef6f693203412d99987843ca90caa0b70fc20ffcdcbb2a917b0a64f'))throw Error('invalid runtime manifest');for(const f of m.files)if(!Number.isSafeInteger(f.bytes)||f.bytes<=0||f.bytes>1024*1024*1024||f.chunks?.length!==Math.ceil(f.bytes/m.chunkBytes)||!f.chunks.every(x=>hex.test(x)))throw Error('invalid asset record');return m}
+          const sha=async b=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b)),x=>x.toString(16).padStart(2,'0')).join('');
+          async function verify(response,f,chunkSize){if(!response||response.status!==200||!response.body||response.type==='opaque'||response.redirected)return false;const reader=response.body.getReader(),buf=new Uint8Array(chunkSize);let filled=0,bytes=0,index=0;try{for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.length;if(bytes>f.bytes)return false;for(let pos=0;pos<value.length;){const n=Math.min(chunkSize-filled,value.length-pos);buf.set(value.subarray(pos,pos+n),filled);filled+=n;pos+=n;if(filled===chunkSize){if(await sha(buf)!==f.chunks[index++])return false;filled=0}}}if(filled&&await sha(buf.subarray(0,filled))!==f.chunks[index++])return false;return bytes===f.bytes&&index===f.chunks.length}finally{try{await reader.cancel()}catch{}reader.releaseLock()}}
+          class RuntimeCache{
+           constructor({manifest,scope,storage,fetcher}){this.m=validate(manifest);this.scope=new URL(scope);this.storage=storage;this.fetcher=fetcher;this.name='v41931-runtime:'+this.scope.href+':'+this.m.version;this.marker=new URL('__v41931_ready__',this.scope).href;this.files=new Map(this.m.files.map(f=>[new URL(f.path,this.scope).href,f]));this.pending=null;this.verified=false}
+           isProtected(url){const u=new URL(url);return [...this.files.keys()].some(x=>{const p=new URL(x);return p.origin===u.origin&&p.pathname===u.pathname})}
+           async prepare(){if(this.pending)return this.pending;this.pending=this._prepare().finally(()=>{this.pending=null});return this.pending}
+           async _prepare(){this.verified=false;const c=await this.storage.open(this.name);await c.delete(this.marker);let reused=0,downloaded=0,downloadBytes=0;try{for(const [url,f] of this.files){let good=false;try{good=await verify(await c.match(url),f,this.m.chunkBytes)}catch{}if(good){reused++;continue}await c.delete(url);try{const r=await this.fetcher(url,{cache:'no-store',redirect:'error',credentials:'same-origin'});if(r.status!==200||!r.body||r.redirected||r.type==='opaque')throw Error('network asset unavailable');await c.put(url,r);if(!await verify(await c.match(url),f,this.m.chunkBytes))throw Error('asset integrity mismatch');downloaded++;downloadBytes+=f.bytes}catch(e){await c.delete(url);throw e}}await c.put(this.marker,new Response(this.m.version));this.verified=true;return {status:'ready',version:this.m.version,reused,downloaded,downloadBytes,assetBytes:this.m.files.reduce((n,f)=>n+f.bytes,0),fixtureOnly:!!this.m.fixtureOnly}}catch(e){await c.delete(this.marker);throw e}}
+           async serve(request){const url=typeof request==='string'?request:request.url;if(!this.files.has(url)|| (request.method&&request.method!=='GET'))return new Response('runtime path rejected',{status:403});if(this.pending)return new Response('runtime preparation in progress',{status:503});const c=await this.storage.open(this.name);const marker=await c.match(this.marker);if(!marker||await marker.text()!==this.m.version)return new Response('prepare runtime first',{status:503});const r=await c.match(url);if(!r){this.verified=false;await c.delete(this.marker);return new Response('runtime cache incomplete; prepare again',{status:503})}return r}
+          }
+          const api={RuntimeCache,validate,verify};if(typeof module==='object'&&module.exports)module.exports=api;else root.MobileCacheCore=api;
+          })(globalThis);
+          SOURCE
+          cat > site/mobile-sw.js <<'SOURCE'
+          'use strict';
+          importScripts('mobile-manifest.js','mobile-cache-core.js');
+          const runtime=new MobileCacheCore.RuntimeCache({manifest:self.V41931_MANIFEST,scope:self.registration.scope,storage:caches,fetcher:fetch.bind(self)});
+          self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+          // No skipWaiting, no deletion of other caches, no interception of recordings or other requests.
+          self.addEventListener('fetch',e=>{if(runtime.isProtected(e.request.url))e.respondWith(runtime.serve(e.request))});
+          self.addEventListener('message',e=>{if(e.data?.type!=='V41931_PREPARE'||!e.ports?.[0])return;const port=e.ports[0];e.waitUntil(runtime.prepare().then(r=>port.postMessage(r),err=>port.postMessage({status:'error',error:String(err).slice(0,250)})).finally(()=>port.close()))});
+          SOURCE
+          cat > site/mobile-session.js <<'SOURCE'
+          'use strict';
+          (function(root){
+          class MobileSession{
+           constructor({nav=navigator,doc=document,win=window,createRunner=()=>root.createV41930BrowserDiagnostic(),timeoutMs=300000}={}){this.nav=nav;this.doc=doc;this.win=win;this.createRunner=createRunner;this.timeoutMs=timeoutMs;this.runner=null;this.busy=false;this.ready=null;this.closed=false;this.epoch=0;this.hide=()=>{if(this.doc.hidden)this.cancel()};this.leave=()=>this.cancel();this.changed=()=>{this.ready=null;this.cancel()};doc.addEventListener('visibilitychange',this.hide);win.addEventListener('pagehide',this.leave);nav.serviceWorker?.addEventListener('controllerchange',this.changed)}
+           cancel(){this.epoch++;this.runner?.cancel()}
+           close(){this.closed=true;this.cancel();this.doc.removeEventListener('visibilitychange',this.hide);this.win.removeEventListener('pagehide',this.leave);this.nav.serviceWorker?.removeEventListener('controllerchange',this.changed)}
+           async exclusive(fn){if(this.closed||this.doc.hidden||this.busy)throw Error('session closed, hidden or busy');if(!this.nav.locks)throw Error('cross-tab lock unavailable; mobile diagnostic blocked');this.busy=true;const epoch=this.epoch;try{return await this.nav.locks.request('V41931-single-model-diagnostic',{ifAvailable:true},async lock=>{if(!lock)throw Error('another tab is preparing or recognizing');if(this.closed||this.doc.hidden||epoch!==this.epoch)throw Error('cancelled');return fn(epoch)})}finally{this.busy=false}}
+           async persistence(){const s=this.nav.storage;let persisted=null,quota=null,usage=null;try{persisted=await s?.persisted?.()??null;const e=await s?.estimate?.();quota=e?.quota??null;usage=e?.usage??null}catch{}return {persisted,quota,usage,guaranteed:false}}
+           async requestPersistence(){let granted=null;try{granted=await this.nav.storage?.persist?.()??null}catch{}return {granted,guaranteed:false}}
+           async prepare(){return this.exclusive(epoch=>this.prepareLocked(epoch))}
+           async prepareLocked(epoch){this.ready=null;const sw=this.nav.serviceWorker;if(!sw||!this.win.isSecureContext)throw Error('HTTPS or localhost service worker required');const script=new URL('mobile-sw.js',this.win.location.href).href;const reg=await sw.register(script,{scope:'./',updateViaCache:'none'});await sw.ready;const controller=sw.controller;if(!controller||controller.scriptURL!==script||reg.active!==controller)throw Error('reload controlled page before preparing runtime');const report=await new Promise((resolve,reject)=>{const ch=new MessageChannel();const timer=setTimeout(()=>{ch.port1.close();reject(Error('runtime prepare timeout; do not start ASR'))},this.timeoutMs);ch.port1.onmessage=e=>{clearTimeout(timer);ch.port1.close();e.data?.status==='ready'?resolve(e.data):reject(Error(e.data?.error||'runtime prepare failed'))};controller.postMessage({type:'V41931_PREPARE'},[ch.port2])});if(epoch!==this.epoch||this.doc.hidden||this.closed||sw.controller!==controller)throw Error('preparation interrupted');this.ready={controller,report};return {...report,storage:await this.persistence()}}
+           async run(item,options={}){return this.exclusive(async epoch=>{if(!this.ready||this.ready.controller!==this.nav.serviceWorker.controller)throw Error('prepare runtime first');if(this.ready.report.fixtureOnly)throw Error('fixture runtime cannot run ASR');const runner=this.createRunner();this.runner=runner;try{if(epoch!==this.epoch||this.doc.hidden)throw Error('cancelled');const r=await runner.run([item],{...options,device:'mobile',pcApproved:false,qwenEnabled:false,runtimeIdentity:null,profile:'economy'});if(epoch!==this.epoch)throw Error('cancelled');return r}finally{runner.cancel();this.runner=null}})}
+          }
+          if(typeof module==='object'&&module.exports)module.exports={MobileSession};else root.MobileSession=MobileSession;
+          })(globalThis);
+          SOURCE
+          cat > site/sense/single-worker.js <<'SOURCE'
+          'use strict';
+          // Single recognizer diagnostic for memory-constrained devices; no simultaneous decode.
+          // HEAPU8 size is linear memory capacity, NOT process RSS or a hard memory cap.
+          const LIMIT=1024*1024*1024;
+          const engines=new Map();let busy=false,failed=false;
+          var Module={onAbort:e=>{failed=true;postMessage({type:'fatal',error:String(e)})},onRuntimeInitialized:()=>postMessage({type:'ready'})};
+          try{importScripts('sherpa-onnx-asr.js','sherpa-onnx-wasm-main-vad-asr.js')}catch(e){failed=true;postMessage({type:'fatal',error:String(e)})}
+          const heap=()=>Number.isSafeInteger(Module.HEAPU8?.byteLength)?Module.HEAPU8.byteLength:null;
+          function guardHeap(){const h=heap();if(h!==null&&h>LIMIT)throw Error('experimental WASM linear memory threshold exceeded; retry baseline')}
+          onmessage=e=>{
+           const {id,mode,samples}=e.data;
+           if(failed||busy){postMessage({type:'error',id,error:'engine unavailable or busy'});return}
+           busy=true;let stream;
+           try{
+            if(!['auto','zh'].includes(mode)||!(samples instanceof Float32Array)||!samples.length||samples.length>480000||samples.some(x=>!Number.isFinite(x)))throw Error('invalid request');
+            guardHeap();let engine=engines.get(mode),initMs=0;const cacheHit=!!engine;
+            if(!engine){for(const old of engines.values())old.free();engines.clear();const t=performance.now();engine=new OfflineRecognizer({featConfig:{sampleRate:16000,featureDim:80},modelConfig:{tokens:'./tokens.txt',numThreads:1,debug:0,provider:'cpu',senseVoice:{model:'./sense-voice.onnx',language:mode,useInverseTextNormalization:0}}},Module);if(!engine.handle){engine.free();throw Error('recognizer initialization failed')}engines.set(mode,engine);initMs=performance.now()-t;guardHeap()}
+            stream=engine.createStream();const begin=performance.now();stream.acceptWaveform(16000,samples);engine.decode(stream);const raw=engine.getResult(stream);const rawText=typeof raw==='string'?raw:raw.text;const decodeMs=performance.now()-begin;
+            if(typeof rawText!=='string'||!rawText.trim())throw Error('no speech recognized');guardHeap();
+            postMessage({type:'result',id,rawText,requestedLanguage:mode,reportedLanguage:null,confidence:null,initMs,decodeMs,audioSeconds:samples.length/16000,resident:{cacheHit,recognizerCount:engines.size,wasmHeapBytes:heap(),heapStopThresholdBytes:LIMIT,processMemoryBytes:null}});
+           }catch(e){failed=true;postMessage({type:'error',id,error:String(e)});}
+           finally{if(stream)stream.free();if(failed){for(const engine of engines.values()){try{engine.free()}catch{}}engines.clear()}busy=false}
+          };
+          SOURCE
+          cat > make_mobile_manifest.py <<'SOURCE'
+          """Generate deployment manifest from an independently verified SenseVoice runtime.
+          This script does NOT verify the upstream archive; the operator must do that first.
+          """
+          import argparse, hashlib, json
+          from pathlib import Path
+          NAMES=['sherpa-onnx-asr.js','sherpa-onnx-wasm-main-vad-asr.js','sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data']
+          CHUNK=1024*1024
+          p=argparse.ArgumentParser();p.add_argument('runtime',type=Path);p.add_argument('--archive-sha256',required=True);p.add_argument('--test-fixtures',action='store_true');a=p.parse_args()
+          expected='b7cb2409bef6f693203412d99987843ca90caa0b70fc20ffcdcbb2a917b0a64f'
+          if not a.test_fixtures and a.archive_sha256!=expected: p.error('Expected V41908 runtime archive identity; verify its archive and manifest independently first')
+          files=[]
+          for name in NAMES:
+           f=a.runtime/'sense'/name; chunks=[]; size=0
+           with f.open('rb') as h:
+            while b:=h.read(CHUNK): chunks.append(hashlib.sha256(b).hexdigest());size+=len(b)
+           if not size: raise ValueError(f'empty asset {name}')
+           files.append(dict(path='sense/'+name,bytes=size,chunks=chunks))
+          m=dict(schema='V41931_RUNTIME_MANIFEST',archiveSha256=a.archive_sha256,fixtureOnly=a.test_fixtures,chunkBytes=CHUNK,files=files)
+          m['version']=hashlib.sha256(json.dumps(m,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+          (a.runtime/'mobile-manifest.js').write_text('self.V41931_MANIFEST='+json.dumps(m,separators=(',',':'))+';\n')
+          print(m['version'],sum(x['bytes'] for x in files),'bytes', 'FIXTURE ONLY' if a.test_fixtures else 'host archive identity asserted, not verified by generator')
+          SOURCE
+          cat > real-cache-v41937.cjs <<'SOURCE'
+          'use strict';
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          const fs=require('node:fs');
+          const path=require('node:path');
+          const {performance}=require('node:perf_hooks');
+          const base='http://127.0.0.1:8765/';
+          const names=['sherpa-onnx-asr.js','sherpa-onnx-wasm-main-vad-asr.js','sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data'];
+          const report={version:'4.19.37',runtimeArchiveSha256:'b7cb2409bef6f693203412d99987843ca90caa0b70fc20ffcdcbb2a917b0a64f',checks:[],runs:[],mobileDeviceRuns:0,scope:'desktop Chromium localhost secure context; public upstream fixtures only; runtime cache not full offline app'};
+          function pass(name,detail){report.checks.push({name,detail});console.log('PASS',name,JSON.stringify(detail));}
+          function hits(){const log=fs.readFileSync('server.log','utf8');return Object.fromEntries(names.map(n=>[n,log.split('\n').filter(l=>l.includes('GET /sense/'+n+' HTTP/')&&l.includes(' 200 ')).length]));}
+          async function controlled(ctx){const p=ctx.pages()[0]||await ctx.newPage();p.on('pageerror',e=>console.error('PAGEERROR',String(e)));await p.goto(base+'index.html');await p.evaluate(async()=>{await navigator.serviceWorker.register('mobile-sw.js',{scope:'./',updateViaCache:'none'});await navigator.serviceWorker.ready;});await p.waitForFunction(()=>!!navigator.serviceWorker.controller,{},{timeout:30000});await p.evaluate(()=>{window.s=new MobileSession({timeoutMs:300000})});return p;}
+          async function prep(p){const t=performance.now();const r=await p.evaluate(()=>s.prepare());return {...r,elapsedMs:performance.now()-t};}
+          async function worker(p){await p.evaluate(async()=>{window.w=new Worker('sense/single-worker.js');await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('worker boot timeout')),180000);w.onmessage=e=>{if(e.data.type==='ready'||e.data.type==='fatal'){clearTimeout(timer);e.data.type==='ready'?resolve():reject(Error(e.data.error))}};w.onerror=e=>{clearTimeout(timer);reject(Error(e.message))}})});}
+          async function infer(p,label){const a=await p.evaluate(async()=>{const out=[];for(const [i,lang] of ['ko','zh'].entries()){const samples=window.audio[lang];const r=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('decode timeout')),90000);w.onmessage=e=>{if(e.data.id===i||e.data.type==='fatal'){clearTimeout(timer);e.data.type==='result'?resolve(e.data):reject(Error(e.data.error))}};w.postMessage({id:i,mode:'auto',samples});});out.push({...r,lang});}return out;});assert.equal(a.length,2);for(const r of a){assert.ok((r.lang==='ko'?/[가-힣]/u:/\p{Script=Han}/u).test(r.rawText),r.rawText);assert.equal(r.resident.recognizerCount,1);}report.runs.push({label,outcomes:a});return a.map(r=>r.rawText);}
+          async function audio(p){await p.evaluate(async()=>{window.audio={};for(const l of ['ko','zh']){const r=await fetch(l+'.f32',{cache:'no-store'});if(!r.ok)throw Error('fixture fetch');window.audio[l]=new Float32Array(await r.arrayBuffer())}});}
+          (async()=>{const dir=path.resolve('chromium-profile');let ctx;try{
+           ctx=await chromium.launchPersistentContext(dir,{headless:true,serviceWorkers:'allow'});let p=await controlled(ctx);report.browser=ctx.browser()?.version()||'Chromium persistent context';
+           const cold=await prep(p);assert.equal(cold.downloaded,4);assert.equal(cold.reused,0);assert.equal(cold.fixtureOnly,false);const h=hits();assert.deepEqual(Object.values(h),[1,1,1,1]);pass('cold real runtime cache',cold);
+           await audio(p);await worker(p);const baseline=await infer(p,'cold-online');await ctx.setOffline(true);const warm=await prep(p);assert.equal(warm.reused,4);assert.equal(warm.downloaded,0);assert.deepEqual(await infer(p,'warm-worker-offline'),baseline);assert.deepEqual(hits(),h);pass('offline integrity recheck and warm worker inference',warm);
+           await ctx.setOffline(false);await ctx.close();ctx=null;
+           ctx=await chromium.launchPersistentContext(dir,{headless:true,serviceWorkers:'allow'});p=await controlled(ctx);const restart=await prep(p);assert.equal(restart.reused,4);assert.equal(restart.downloaded,0);await audio(p);await worker(p);assert.deepEqual(await infer(p,'restart-fresh-worker'),baseline);assert.deepEqual(hits(),h);pass('persistent profile restart, fresh Worker, zero runtime redownload',restart);await p.evaluate(()=>w.terminate());
+           await p.evaluate(async()=>{const key=(await caches.keys()).find(k=>k.startsWith('v41931-runtime:'));const c=await caches.open(key);await c.delete(new URL('sense/sherpa-onnx-wasm-main-vad-asr.data',location.href).href)});
+           assert.equal(await p.evaluate(()=>fetch('sense/sherpa-onnx-wasm-main-vad-asr.data').then(r=>r.status)),503);await ctx.setOffline(true);await assert.rejects(prep(p));await ctx.setOffline(false);const repair=await prep(p);assert.equal(repair.downloaded,1);assert.equal(repair.reused,3);const h2=hits();assert.deepEqual(Object.values(h2),[1,1,1,2]);pass('partial eviction fails closed offline, online repairs one asset',repair);
+           await p.evaluate(async()=>{const key=(await caches.keys()).find(k=>k.startsWith('v41931-runtime:'));const c=await caches.open(key);await c.put(new URL('sense/sherpa-onnx-asr.js',location.href).href,new Response('corrupt'))});const corrupt=await prep(p);assert.equal(corrupt.downloaded,1);assert.equal(corrupt.reused,3);assert.deepEqual(Object.values(hits()),[2,1,1,2]);pass('corruption detected and single asset repaired',corrupt);
+           await worker(p);assert.deepEqual(await infer(p,'after-repair'),baseline);assert.deepEqual(Object.values(hits()),[2,1,1,2]);pass('repaired runtime transcripts equal baseline',{});report.status='passed';
+           }finally{if(ctx)await ctx.close();fs.writeFileSync('V41937_BROWSER_EVIDENCE.json',JSON.stringify(report,null,2)+'\n');console.log('V41937_BROWSER_EVIDENCE',JSON.stringify(report));}})().catch(e=>{console.error(e);process.exit(1)});
+          SOURCE
+          sha256sum -c <<'HASHES'
+          4abac5e6f486a8b8dcbde21f895429c577332b859d96759419266b73eadf3440  site/mobile-cache-core.js
+          75b4c3d47f633c1b2ad956100d3b904dc1dd2730c036109e95547d3aa41ba9fa  site/mobile-sw.js
+          5f98563821e3a8b4837f2501b67d24f1a04680caddc23c1a67e0267629891d1e  site/mobile-session.js
+          36027a228d1c65cbe3e7706fcda00023bc80128f4f3c3b397b82e481d8748b96  site/sense/single-worker.js
+          9a6950028978e0848519d4d180f2335c3135ecdd9d88818d82ed77423a53dbe3  make_mobile_manifest.py
+          d01cd4ce40b18dd8da58274ec9b4421d832375c4d43a0d420bc5b476381a052a  real-cache-v41937.cjs
+          HASHES
+          python make_mobile_manifest.py site --archive-sha256 "$BUNDLE_SHA"
+          printf '%s\n' '<!doctype html><meta charset="utf-8"><title>V41937 real cache diagnostic</title><script src="mobile-session.js"></script>' > site/index.html
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update; sudo apt-get install -y --no-install-recommends ffmpeg; fi
+          for lang in ko zh; do
+            curl -fsSL --retry 3 "$MODEL_ROOT/test_wavs/$lang.wav" -o "$lang.wav"
+            ffmpeg -v error -i "$lang.wav" -ar 16000 -ac 1 -f f32le "site/$lang.f32"
+          done
+          npm install --no-save --package-lock=false playwright@1.55.0
+          npx playwright install --with-deps chromium
+      - name: Real Chromium runtime cache and persistent profile test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u -m http.server 8765 --bind 127.0.0.1 --directory site > server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do if curl -fsS http://127.0.0.1:8765/index.html >/dev/null; then break; fi; sleep 1; done
+          node real-cache-v41937.cjs
+          cat V41937_BROWSER_EVIDENCE.json >> "$GITHUB_STEP_SUMMARY"
