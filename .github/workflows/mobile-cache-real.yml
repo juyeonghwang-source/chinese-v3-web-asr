@@ -1,4 +1,4 @@
-name: V41937 actual runtime cache and restart
+name: V41937b actual runtime cache and restart
 on:
   workflow_dispatch:
 permissions:
@@ -149,8 +149,11 @@ jobs:
           const {performance}=require('node:perf_hooks');
           const base='http://127.0.0.1:8765/';
           const names=['sherpa-onnx-asr.js','sherpa-onnx-wasm-main-vad-asr.js','sherpa-onnx-wasm-main-vad-asr.wasm','sherpa-onnx-wasm-main-vad-asr.data'];
-          const report={version:'4.19.37',runtimeArchiveSha256:'b7cb2409bef6f693203412d99987843ca90caa0b70fc20ffcdcbb2a917b0a64f',checks:[],runs:[],mobileDeviceRuns:0,scope:'desktop Chromium localhost secure context; public upstream fixtures only; runtime cache not full offline app'};
+          const report={version:'4.19.37b',runtimeArchiveSha256:'b7cb2409bef6f693203412d99987843ca90caa0b70fc20ffcdcbb2a917b0a64f',checks:[],runs:[],mobileDeviceRuns:0,scope:'desktop Chromium localhost secure context; public upstream fixtures only; runtime cache not full offline app'};
           function pass(name,detail){report.checks.push({name,detail});console.log('PASS',name,JSON.stringify(detail));}
+          const gate=path.resolve('runtime-network-blocked');
+          function blockRuntime(block){if(block)fs.writeFileSync(gate,'blocked\n');else fs.rmSync(gate,{force:true});}
+          function deniedData(){return fs.readFileSync('server.log','utf8').split('\n').filter(l=>l.includes('GET /sense/sherpa-onnx-wasm-main-vad-asr.data HTTP/')&&l.includes(' 503 ')).length;}
           function hits(){const log=fs.readFileSync('server.log','utf8');return Object.fromEntries(names.map(n=>[n,log.split('\n').filter(l=>l.includes('GET /sense/'+n+' HTTP/')&&l.includes(' 200 ')).length]));}
           async function controlled(ctx){const p=ctx.pages()[0]||await ctx.newPage();p.on('pageerror',e=>console.error('PAGEERROR',String(e)));await p.goto(base+'index.html');await p.evaluate(async()=>{await navigator.serviceWorker.register('mobile-sw.js',{scope:'./',updateViaCache:'none'});await navigator.serviceWorker.ready;});await p.waitForFunction(()=>!!navigator.serviceWorker.controller,{},{timeout:30000});await p.evaluate(()=>{window.s=new MobileSession({timeoutMs:300000})});return p;}
           async function prep(p){const t=performance.now();const r=await p.evaluate(()=>s.prepare());return {...r,elapsedMs:performance.now()-t};}
@@ -160,14 +163,14 @@ jobs:
           (async()=>{const dir=path.resolve('chromium-profile');let ctx;try{
            ctx=await chromium.launchPersistentContext(dir,{headless:true,serviceWorkers:'allow'});let p=await controlled(ctx);report.browser=ctx.browser()?.version()||'Chromium persistent context';
            const cold=await prep(p);assert.equal(cold.downloaded,4);assert.equal(cold.reused,0);assert.equal(cold.fixtureOnly,false);const h=hits();assert.deepEqual(Object.values(h),[1,1,1,1]);pass('cold real runtime cache',cold);
-           await audio(p);await worker(p);const baseline=await infer(p,'cold-online');await ctx.setOffline(true);const warm=await prep(p);assert.equal(warm.reused,4);assert.equal(warm.downloaded,0);assert.deepEqual(await infer(p,'warm-worker-offline'),baseline);assert.deepEqual(hits(),h);pass('offline integrity recheck and warm worker inference',warm);
-           await ctx.setOffline(false);await ctx.close();ctx=null;
+           await audio(p);await worker(p);const baseline=await infer(p,'cold-online');blockRuntime(true);await ctx.setOffline(true);const warm=await prep(p);assert.equal(warm.reused,4);assert.equal(warm.downloaded,0);assert.deepEqual(await infer(p,'warm-worker-offline'),baseline);assert.deepEqual(hits(),h);pass('offline integrity recheck and warm worker inference',warm);
+           await ctx.setOffline(false);blockRuntime(false);await ctx.close();ctx=null;
            ctx=await chromium.launchPersistentContext(dir,{headless:true,serviceWorkers:'allow'});p=await controlled(ctx);const restart=await prep(p);assert.equal(restart.reused,4);assert.equal(restart.downloaded,0);await audio(p);await worker(p);assert.deepEqual(await infer(p,'restart-fresh-worker'),baseline);assert.deepEqual(hits(),h);pass('persistent profile restart, fresh Worker, zero runtime redownload',restart);await p.evaluate(()=>w.terminate());
            await p.evaluate(async()=>{const key=(await caches.keys()).find(k=>k.startsWith('v41931-runtime:'));const c=await caches.open(key);await c.delete(new URL('sense/sherpa-onnx-wasm-main-vad-asr.data',location.href).href)});
-           assert.equal(await p.evaluate(()=>fetch('sense/sherpa-onnx-wasm-main-vad-asr.data').then(r=>r.status)),503);await ctx.setOffline(true);await assert.rejects(prep(p));await ctx.setOffline(false);const repair=await prep(p);assert.equal(repair.downloaded,1);assert.equal(repair.reused,3);const h2=hits();assert.deepEqual(Object.values(h2),[1,1,1,2]);pass('partial eviction fails closed offline, online repairs one asset',repair);
+           assert.equal(await p.evaluate(()=>fetch('sense/sherpa-onnx-wasm-main-vad-asr.data').then(r=>r.status)),503);const deniedBefore=deniedData();blockRuntime(true);try{await assert.rejects(()=>prep(p),/network asset unavailable/);assert.ok(deniedData()>deniedBefore,'server must actually deny the service-worker repair request');assert.deepEqual(hits(),h);assert.equal(await p.evaluate(()=>fetch('sense/sherpa-onnx-wasm-main-vad-asr.data').then(r=>r.status)),503);pass('missing runtime asset cannot repair when origin denies it',{serverDeniedRequests:deniedData()-deniedBefore,successfulDownloads:0});}finally{blockRuntime(false)}const repair=await prep(p);assert.equal(repair.downloaded,1);assert.equal(repair.reused,3);const h2=hits();assert.deepEqual(Object.values(h2),[1,1,1,2]);pass('partial eviction repaired after origin access restored',repair);
            await p.evaluate(async()=>{const key=(await caches.keys()).find(k=>k.startsWith('v41931-runtime:'));const c=await caches.open(key);await c.put(new URL('sense/sherpa-onnx-asr.js',location.href).href,new Response('corrupt'))});const corrupt=await prep(p);assert.equal(corrupt.downloaded,1);assert.equal(corrupt.reused,3);assert.deepEqual(Object.values(hits()),[2,1,1,2]);pass('corruption detected and single asset repaired',corrupt);
            await worker(p);assert.deepEqual(await infer(p,'after-repair'),baseline);assert.deepEqual(Object.values(hits()),[2,1,1,2]);pass('repaired runtime transcripts equal baseline',{});report.status='passed';
-           }finally{if(ctx)await ctx.close();fs.writeFileSync('V41937_BROWSER_EVIDENCE.json',JSON.stringify(report,null,2)+'\n');console.log('V41937_BROWSER_EVIDENCE',JSON.stringify(report));}})().catch(e=>{console.error(e);process.exit(1)});
+           }finally{blockRuntime(false);if(ctx)await ctx.close();fs.writeFileSync('V41937_BROWSER_EVIDENCE.json',JSON.stringify(report,null,2)+'\n');console.log('V41937_BROWSER_EVIDENCE',JSON.stringify(report));}})().catch(e=>{console.error(e);process.exit(1)});
           SOURCE
           sha256sum -c <<'HASHES'
           4abac5e6f486a8b8dcbde21f895429c577332b859d96759419266b73eadf3440  site/mobile-cache-core.js
@@ -175,7 +178,7 @@ jobs:
           5f98563821e3a8b4837f2501b67d24f1a04680caddc23c1a67e0267629891d1e  site/mobile-session.js
           36027a228d1c65cbe3e7706fcda00023bc80128f4f3c3b397b82e481d8748b96  site/sense/single-worker.js
           9a6950028978e0848519d4d180f2335c3135ecdd9d88818d82ed77423a53dbe3  make_mobile_manifest.py
-          d01cd4ce40b18dd8da58274ec9b4421d832375c4d43a0d420bc5b476381a052a  real-cache-v41937.cjs
+          568e52ff5bb337990fed2dd35b2e02b3fc7112601732fd70e0a183c3e1ff5117  real-cache-v41937.cjs
           HASHES
           python make_mobile_manifest.py site --archive-sha256 "$BUNDLE_SHA"
           printf '%s\n' '<!doctype html><meta charset="utf-8"><title>V41937 real cache diagnostic</title><script src="mobile-session.js"></script>' > site/index.html
@@ -190,9 +193,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -u -m http.server 8765 --bind 127.0.0.1 --directory site > server.log 2>&1 &
+          cat > gated-cache-server.py <<'PY'
+          from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from functools import partial
+          class Handler(SimpleHTTPRequestHandler):
+              def do_GET(self):
+                  if Path('runtime-network-blocked').exists() and urlsplit(self.path).path.startswith('/sense/'):
+                      self.send_error(503, 'Test runtime origin unavailable')
+                      return
+                  super().do_GET()
+          ThreadingHTTPServer(('127.0.0.1', 8765), partial(Handler, directory='site')).serve_forever()
+          PY
+          rm -f runtime-network-blocked
+          node --check real-cache-v41937.cjs
+          python -m py_compile gated-cache-server.py
+          python -u gated-cache-server.py > server.log 2>&1 &
           server=$!
           trap 'kill "$server" || true' EXIT
           for i in {1..30}; do if curl -fsS http://127.0.0.1:8765/index.html >/dev/null; then break; fi; sleep 1; done
+          set +e
           node real-cache-v41937.cjs
-          cat V41937_BROWSER_EVIDENCE.json >> "$GITHUB_STEP_SUMMARY"
+          result=$?
+          set -e
+          if test -f V41937_BROWSER_EVIDENCE.json; then cat V41937_BROWSER_EVIDENCE.json >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$result"
