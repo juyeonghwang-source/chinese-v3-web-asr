@@ -1,0 +1,118 @@
+name: Public pretrained language-ID smoke test
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-lid-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [whisper-onnx, ecapa]
+    env:
+      ENGINE: ${{ matrix.engine }}
+      OMP_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Public fixtures and runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version
+          python -m pip install numpy scipy soundfile huggingface_hub
+          curl -fL --retry 2 -o audio.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/spoken-language-identification-test-wavs.tar.bz2
+          sha256sum audio.tar.bz2
+          tar xjf audio.tar.bz2
+          if [ "$ENGINE" = whisper-onnx ]; then
+            python -m pip install sherpa-onnx
+            curl -fL --retry 2 -o model.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2
+            sha256sum model.tar.bz2
+            tar xjf model.tar.bz2
+          else
+            python -m pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+            python -m pip install speechbrain==1.0.3 'huggingface_hub<1'
+          fi
+          python -m pip freeze
+      - name: Actual acoustic inference, no private inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, time, json, hashlib, pathlib, math, ast
+          import numpy as np, soundfile as sf
+          from scipy.signal import resample_poly
+          engine=os.environ['ENGINE']
+          def sha(path):
+              h=hashlib.sha256()
+              with open(path,'rb') as f:
+                  for chunk in iter(lambda:f.read(1048576),b''): h.update(chunk)
+              return h.hexdigest()
+          def out(**d): print(json.dumps(d,ensure_ascii=False,allow_nan=False),flush=True)
+          if engine=='whisper-onnx':
+              import sherpa_onnx as so
+              root=pathlib.Path('sherpa-onnx-whisper-tiny')
+              enc=root/'tiny-encoder.int8.onnx'; dec=root/'tiny-decoder.int8.onnx'
+              for p in (enc,dec): out(kind='model',file=str(p),sha256=sha(p))
+              model=so.SpokenLanguageIdentification(so.SpokenLanguageIdentificationConfig(whisper=so.SpokenLanguageIdentificationWhisperConfig(encoder=str(enc),decoder=str(dec)),num_threads=2,provider='cpu'))
+              def infer(x):
+                  stream=model.create_stream()
+                  stream.accept_waveform(sample_rate=16000,waveform=x)
+                  return {'label':str(model.compute(stream)),'scores_available':False}
+          else:
+              import torch
+              from huggingface_hub import HfApi,snapshot_download
+              from speechbrain.inference.classifiers import EncoderClassifier
+              torch.set_num_threads(2)
+              repo='speechbrain/lang-id-voxlingua107-ecapa'
+              rev=HfApi().model_info(repo).sha
+              root=pathlib.Path(snapshot_download(repo,revision=rev))
+              out(kind='revision',repo=repo,revision=rev)
+              for p in sorted(root.rglob('*')):
+                  if p.is_file(): out(kind='model',file=p.name,sha256=sha(p))
+              labels={}
+              for line in (root/'label_encoder.txt').read_text().splitlines():
+                  if ' => ' in line:
+                      key,idx=line.rsplit(' => ',1)
+                      if idx.isdigit():
+                          v=ast.literal_eval(key)
+                          if isinstance(v,str) and ': ' in v: labels[int(idx)]=v.split(': ',1)[0]
+              model=EncoderClassifier.from_hparams(source=str(root),savedir='ecapa-local',run_opts={'device':'cpu'})
+              def infer(x):
+                  with torch.inference_mode():
+                      raw,score,index,label=model.classify_batch(torch.from_numpy(x.copy()).unsqueeze(0))
+                  values=raw.squeeze().cpu().numpy()
+                  assert values.ndim==1 and len(values)==len(labels)
+                  prob=np.exp(values-values.max()); prob/=prob.sum()
+                  return {'label':str(label[0]).split(': ',1)[0],'scores_available':True,'scores':{labels[i]:float(prob[i]) for i in range(len(prob))},'score_semantics':'softmax of classifier output; not calibrated'}
+          fixtures={'ko':'ko-korean.wav','zh':'zh-chinese.wav','en':'en-english.wav','ja':'ja-japanese.wav'}
+          total=0
+          for lang,name in fixtures.items():
+              path=pathlib.Path('spoken-language-identification-test-wavs')/name
+              x,sr=sf.read(path,dtype='float32',always_2d=True)
+              x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype('float32')
+              out(kind='fixture',source='public upstream test waves',file=name,sha256=sha(path),seconds=len(x)/16000)
+              windows=[('full',0,len(x))]
+              if lang in ('ko','zh'):
+                  for dur in (0.4,0.8,1.6):
+                      n=round(dur*16000)
+                      if n<=len(x):
+                          for a in sorted(set((0,(len(x)-n)//2,len(x)-n))):windows.append((str(dur),a,a+n))
+              for group,a,b in windows:
+                  clip=x[a:b]; t=time.perf_counter()
+                  pred=infer(clip)
+                  out(kind='inference',engine=engine,fixture=name,source_language=lang,group=group,start=a/16000,end=b/16000,rms=float(np.sqrt(np.mean(clip**2))),elapsed_ms=round((time.perf_counter()-t)*1000,2),**pred)
+                  total+=1
+          for duration in (0.4,1.6):
+              t=time.perf_counter();pred=infer(np.zeros(round(duration*16000),dtype=np.float32))
+              out(kind='silence',engine=engine,duration=duration,elapsed_ms=round((time.perf_counter()-t)*1000,2),**pred);total+=1
+          out(kind='complete',engine=engine,actual_calls=total,scope='one public source clip per language; overlapping windows are not independent; no learner or holdout evaluation')
+          PY
