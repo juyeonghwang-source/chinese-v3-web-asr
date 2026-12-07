@@ -1,0 +1,109 @@
+name: Public SenseVoice metadata and language switch diagnostic
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-lid-switch.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  switch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OMP_NUM_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download verified public assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install 'numpy<2' scipy soundfile sherpa-onnx
+          curl -fL --retry 2 -o audio.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/spoken-language-identification-test-wavs.tar.bz2
+          curl -fL --retry 2 -o whisper.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2
+          sha256sum -c <<'HASH'
+          2b0f4f7cadb0313b1d2a8a9887e7af14dbdf8696083012bf1101c58f35af6a79  audio.tar.bz2
+          c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1  whisper.tar.bz2
+          HASH
+          tar xjf audio.tar.bz2
+          tar xjf whisper.tar.bz2
+          mkdir sense
+          base=https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+          curl -fL --retry 2 -o sense/model.int8.onnx "$base/model.int8.onnx"
+          curl -fL --retry 2 -o sense/tokens.txt "$base/tokens.txt"
+          sha256sum -c <<'HASH'
+          c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51  sense/model.int8.onnx
+          f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  sense/tokens.txt
+          HASH
+          python -m pip freeze
+      - name: Actual model metadata and constructed switch inference
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import numpy as np, soundfile as sf, sherpa_onnx as so
+          import json, time, math, pathlib, hashlib
+          from scipy.signal import resample_poly
+          def out(**d): print(json.dumps(d,ensure_ascii=False,allow_nan=False),flush=True)
+          sr=16000
+          root=pathlib.Path('sherpa-onnx-whisper-tiny')
+          enc=root/'tiny-encoder.int8.onnx';dec=root/'tiny-decoder.int8.onnx'
+          w=so.SpokenLanguageIdentification(so.SpokenLanguageIdentificationConfig(whisper=so.SpokenLanguageIdentificationWhisperConfig(encoder=str(enc),decoder=str(dec)),num_threads=2,provider='cpu'))
+          s=so.OfflineRecognizer.from_sense_voice(model='sense/model.int8.onnx',tokens='sense/tokens.txt',language='auto',use_itn=True,num_threads=2)
+          def infer(model,x):
+              t=time.perf_counter()
+              stream=model.create_stream()
+              stream.accept_waveform(sr,np.asarray(x,dtype='float32'))
+              if model is w:
+                  raw=str(w.compute(stream)); text=None;event=None
+              else:
+                  s.decode_stream(stream)
+                  r=stream.result
+                  raw=getattr(r,'lang',None)
+                  text=r.text
+                  event=getattr(r,'event',None)
+              label=str(raw).replace('<|','').replace('|>','') if raw is not None else None
+              return {'label':label,'raw_lang':raw,'transcript':text,'event':event,'elapsed_ms':round((time.perf_counter()-t)*1000,2)}
+          clips={}
+          ncall=0
+          for lang,name in {'ko':'ko-korean.wav','zh':'zh-chinese.wav','en':'en-english.wav','ja':'ja-japanese.wav'}.items():
+              x,fs=sf.read('spoken-language-identification-test-wavs/'+name,dtype='float32',always_2d=True)
+              x=x.mean(axis=1)
+              if fs!=sr:
+                  g=math.gcd(fs,sr);x=resample_poly(x,sr//g,fs//g).astype('float32')
+              clips[lang]=x
+              windows=[('full',0,len(x))]
+              if lang in ('ko','zh'):
+                  for dur in (.4,.8,1.6):
+                      n=round(dur*sr)
+                      for a in sorted(set((0,(len(x)-n)//2,len(x)-n))):windows.append((str(dur),a,a+n))
+              for group,a,b in windows:
+                  out(kind='single',engine='sensevoice',source_language=lang,group=group,start=a/sr,end=b/sr,**infer(s,x[a:b]));ncall+=1
+          for duration in (.4,1.6):
+              out(kind='silence',engine='sensevoice',duration=duration,**infer(s,np.zeros(round(duration*sr),dtype='float32')));ncall+=1
+          # Artificial edit boundaries, NOT natural code switching or syllable labels.
+          # Use the same source pair in each direction; no reference text is given to either model.
+          def center(x,n):
+              a=(len(x)-n)//2;return x[a:a+n]
+          for outer,inner in [('ko','zh'),('zh','ko')]:
+              for duration in (.4,.8,1.6):
+                  L=round(1.2*sr);M=round(duration*sr)
+                  x=np.concatenate([clips[outer][:L],center(clips[inner],M),clips[outer][-L:]])
+                  edit=(L,L+M)
+                  ident=outer+'-'+inner+'-'+str(duration)
+                  for model,engine in [(w,'whisper-onnx'),(s,'sensevoice')]:
+                      out(kind='splice_full',engine=engine,fixture=ident,edit_boundaries=[a/sr for a in edit],**infer(model,x));ncall+=1
+                      for width in (.4,.8,1.6):
+                          N=round(width*sr)
+                          rows=[]
+                          for a in range(0,len(x)-N+1,round(.2*sr)):
+                              b=a+N
+                              expected=inner if a>=edit[0] and b<=edit[1] else outer if b<=edit[0] or a>=edit[1] else 'mixed'
+                              pred=infer(model,x[a:b]);ncall+=1
+                              rows.append({'start':a/sr,'end':b/sr,'expected_source':expected,**pred})
+                          out(kind='splice_windows',engine=engine,fixture=ident,width=width,edit_boundaries=[a/sr for a in edit],windows=rows)
+          out(kind='complete',actual_calls=ncall,scope='public source pair, constructed edit boundaries, no natural mixed or private holdout evaluation')
+          PY
