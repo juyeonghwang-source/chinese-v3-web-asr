@@ -1,0 +1,101 @@
+name: V41973 public Korean development control audio transfer
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-korean-controls-v41973.yml']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare public FLEURS Korean controls only
+        run: |
+          set -euo pipefail
+          python -m pip install numpy scipy soundfile requests webrtcvad-wheels
+          python - <<'PY'
+          import requests, io, hashlib, json, tarfile, csv, pathlib, time, math, collections, os, ast, webrtcvad
+          import numpy as np, soundfile as sf
+          from scipy.signal import resample_poly
+          def out(**d): print(json.dumps(d,ensure_ascii=False,allow_nan=False),flush=True)
+          def get(url,**kw):
+              r=requests.get(url,timeout=(20,120),**kw);r.raise_for_status();return r
+          def filehash(data): return hashlib.sha256(data).hexdigest()
+          repo='google/fleurs'
+          rev='70bb2e84b976b7e960aa89f1c648e09c59f894dd'
+          out(kind='dataset',repo=repo,revision=rev,license='CC-BY-4.0',split='dev',scope='read speech, no speaker IDs, no natural mixed speech; not an independent heldout model test')
+          def vad_frames(x):
+              vad=webrtcvad.Vad(2)
+              pcm=(np.clip(x,-1,1)*32767).astype('<i2')
+              return np.asarray([vad.is_speech(pcm[i:i+320].tobytes(),16000) for i in range(0,len(pcm)-319,320)],dtype=int)
+          bank={'ko':[],'zh':[]}
+          counts=collections.defaultdict(lambda:[0,0])
+          for lang,config in [('ko','ko_kr')]:
+              base=f'https://huggingface.co/datasets/{repo}/resolve/{rev}/data/{config}'
+              table=get(base+'/dev.tsv').content
+              assert filehash(table)=={'ko_kr':'6b236de107c6a1672233f6d710d26adfdb55570a3e6e35aca9dc4ff2be01cea4','cmn_hans_cn':'6b4efd804b543048feb278db06f3b58b5ea171cdd4ba072e328ad630ca25384b'}[config]
+              out(kind='metadata',config=config,sha256=filehash(table))
+              rows=list(csv.reader(io.StringIO(table.decode('utf-8')),delimiter='\t'))
+              # Only non-Latin-script reference sentences selected, solely for evaluation corpus construction.
+              # No sentence or expected language passed to inference.
+              chosen=[]; seen=set(); gender_counts=collections.Counter()
+              for row in rows:
+                  if len(row)<7: continue
+                  ident,name,raw=row[:3]; gender=row[-1].strip().upper()
+                  if gender not in ('MALE','FEMALE') or gender_counts[gender]>=24 or ident in seen: continue
+                  if any('A'<=c<='Z' or 'a'<=c<='z' for c in raw):continue
+                  chosen.append((ident,name,gender,raw));seen.add(ident);gender_counts[gender]+=1
+                  if len(chosen)==48:break
+              assert len(chosen)==48 and gender_counts=={'MALE':24,'FEMALE':24},gender_counts
+              archive=pathlib.Path(config+'.tar.gz')
+              h=hashlib.sha256()
+              with get(base+'/audio/dev.tar.gz',stream=True) as r,archive.open('wb') as f:
+                  for c in r.iter_content(1048576):
+                      f.write(c);h.update(c)
+              assert h.hexdigest()=={'ko_kr':'496edcb5323e75b4a2830f5b5623684a0baf86d3728101853fd4fe503372157c','cmn_hans_cn':'3bc33212d5974eef7feb04bc4792458d6cd7e14ff10a1a24772f3c45ea87a822'}[config]
+              out(kind='archive',config=config,sha256=h.hexdigest())
+              wanted={name:(ident,gender,raw) for ident,name,gender,raw in chosen}
+              found=set()
+              with tarfile.open(archive,'r:gz') as tar:
+                  for member in tar:
+                      name=pathlib.PurePosixPath(member.name).name
+                      if not member.isfile() or name not in wanted:continue
+                      assert name not in found;found.add(name)
+                      data=tar.extractfile(member).read()
+                      x,sr=sf.read(io.BytesIO(data),dtype='float32',always_2d=True)
+                      x=x.mean(axis=1)
+                      if sr!=16000:
+                          g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype('float32')
+                      ident,gender,raw=wanted[name]
+                      out(kind='fixture',language=lang,gender=gender,source_id=ident,file=name,sha256=filehash(data),seconds=len(x)/16000)
+                      bank[lang].append((ident,x,raw))
+              assert found==set(wanted),(len(found),len(wanted))
+          import unicodedata,re
+          gc=collections.Counter();new=set()
+          for ident,name,gender,raw in chosen:
+              k=gc[gender];gc[gender]+=1
+              if k>=20:new.add(ident)
+          root=pathlib.Path('controls');root.mkdir()
+          rows=[]
+          for ident,x,raw in sorted(bank['ko'],key=lambda z:z[0]):
+              if ident not in new:continue
+              n=51200;flags=vad_frames(x);nf=n//320
+              assert len(x)>=n
+              sums=np.convolve(flags,np.ones(nf,dtype=int),mode='valid');ties=np.flatnonzero(sums==sums.max())
+              a=int(ties[np.argmin(abs(ties*320-(len(x)-n)//2))])*320
+              clip=np.ascontiguousarray(x[a:a+n],dtype='<f4')
+              p=root/(ident+'.wav');sf.write(p,clip,16000,subtype='FLOAT')
+              rows.append({'id':ident,'file':p.name,'sha256':filehash(p.read_bytes()),'pcm_sha256':filehash(clip.tobytes()),'source_offset_samples':a,'duration':3.2})
+          assert len(rows)==8
+          (root/'MANIFEST.json').write_text(json.dumps({'repo':repo,'revision':rev,'license':'CC-BY-4.0','split':'dev','selection':'text IDs not in earlier 40 chosen; not speaker-independent','rows':rows},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-korean-controls-v41973
+          path: controls/
+          retention-days: 1
+          if-no-files-found: error
