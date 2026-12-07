@@ -1,0 +1,91 @@
+name: Public FLEURS matched-source language ID test
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-fleurs-lid.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OMP_NUM_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Public dependencies and model
+        run: |
+          set -euo pipefail
+          python -m pip install 'numpy<2' scipy soundfile sherpa-onnx requests
+          curl -fL --retry 2 -o whisper.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2
+          echo 'c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1  whisper.tar.bz2' | sha256sum -c
+          tar xjf whisper.tar.bz2
+          python -m pip freeze
+      - name: Matched-source public human speech inference
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import requests, io, hashlib, json, tarfile, csv, pathlib, time, math, collections
+          import numpy as np, soundfile as sf, sherpa_onnx as so
+          from scipy.signal import resample_poly
+          def out(**d): print(json.dumps(d,ensure_ascii=False,allow_nan=False),flush=True)
+          def get(url,**kw):
+              r=requests.get(url,timeout=(20,120),**kw);r.raise_for_status();return r
+          def filehash(data): return hashlib.sha256(data).hexdigest()
+          repo='google/fleurs'
+          rev=get('https://huggingface.co/api/datasets/'+repo).json()['sha']
+          out(kind='dataset',repo=repo,revision=rev,license='CC-BY-4.0',split='dev',scope='read speech, no speaker IDs, no natural mixed speech; not an independent heldout model test')
+          root=pathlib.Path('sherpa-onnx-whisper-tiny')
+          model=so.SpokenLanguageIdentification(so.SpokenLanguageIdentificationConfig(whisper=so.SpokenLanguageIdentificationWhisperConfig(encoder=str(root/'tiny-encoder.int8.onnx'),decoder=str(root/'tiny-decoder.int8.onnx')),num_threads=2,provider='cpu'))
+          counts=collections.defaultdict(lambda:[0,0])
+          for lang,config in [('ko','ko_kr'),('zh','cmn_hans_cn')]:
+              base=f'https://huggingface.co/datasets/{repo}/resolve/{rev}/data/{config}'
+              table=get(base+'/dev.tsv').content
+              out(kind='metadata',config=config,sha256=filehash(table))
+              rows=list(csv.reader(io.StringIO(table.decode('utf-8')),delimiter='\t'))
+              # Only non-Latin-script reference sentences selected, solely for evaluation corpus construction.
+              # No sentence or expected language passed to inference.
+              chosen=[]; seen=set(); gender_counts=collections.Counter()
+              for row in rows:
+                  if len(row)<7: continue
+                  ident,name,raw=row[:3]; gender=row[-1].strip().upper()
+                  if gender not in ('MALE','FEMALE') or gender_counts[gender]>=8 or ident in seen: continue
+                  if any('A'<=c<='Z' or 'a'<=c<='z' for c in raw):continue
+                  chosen.append((ident,name,gender));seen.add(ident);gender_counts[gender]+=1
+                  if len(chosen)==16:break
+              assert len(chosen)==16 and gender_counts=={'MALE':8,'FEMALE':8},gender_counts
+              archive=pathlib.Path(config+'.tar.gz')
+              h=hashlib.sha256()
+              with get(base+'/audio/dev.tar.gz',stream=True) as r,archive.open('wb') as f:
+                  for c in r.iter_content(1048576):
+                      f.write(c);h.update(c)
+              out(kind='archive',config=config,sha256=h.hexdigest())
+              wanted={name:(ident,gender) for ident,name,gender in chosen}
+              found=set()
+              with tarfile.open(archive,'r:gz') as tar:
+                  for member in tar:
+                      name=pathlib.PurePosixPath(member.name).name
+                      if not member.isfile() or name not in wanted:continue
+                      assert name not in found;found.add(name)
+                      data=tar.extractfile(member).read()
+                      x,sr=sf.read(io.BytesIO(data),dtype='float32',always_2d=True)
+                      x=x.mean(axis=1)
+                      if sr!=16000:
+                          g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype('float32')
+                      ident,gender=wanted[name]
+                      out(kind='fixture',language=lang,gender=gender,source_id=ident,file=name,sha256=filehash(data),seconds=len(x)/16000)
+                      windows=[('full',0,len(x))]
+                      for dur in (.4,.8,1.6):
+                          n=round(dur*16000);assert len(x)>=n
+                          a=(len(x)-n)//2;windows.append((str(dur),a,a+n))
+                      for group,a,b in windows:
+                          clip=x[a:b];t=time.perf_counter();stream=model.create_stream();stream.accept_waveform(16000,clip);label=str(model.compute(stream))
+                          counts[(lang,group)][0]+=int(label==lang);counts[(lang,group)][1]+=1
+                          out(kind='inference',language=lang,source_id=ident,gender=gender,group=group,start=a/16000,end=b/16000,rms=float(np.sqrt(np.mean(clip**2))),label=label,elapsed_ms=round((time.perf_counter()-t)*1000,2))
+              assert found==set(wanted),(len(found),len(wanted))
+          out(kind='complete',actual_calls=sum(x[1] for x in counts.values()),results=[{'lang':k[0],'group':k[1],'correct':v[0],'total':v[1]} for k,v in sorted(counts.items())])
+          PY
