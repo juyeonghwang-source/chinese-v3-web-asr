@@ -1,0 +1,328 @@
+name: V41958 short insertion blind scan and reconstruction
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-insert-v41958.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      SHARD: ${{ matrix.shard }}
+      ENGINE: sensevoice
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Public dependencies and model
+        run: |
+          set -euo pipefail
+          python -m pip install 'numpy<2' scipy soundfile sherpa-onnx requests webrtcvad-wheels
+          curl -fL --retry 2 -o whisper.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2
+          echo 'c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1  whisper.tar.bz2' | sha256sum -c
+          tar xjf whisper.tar.bz2
+          if [ "$ENGINE" = whisper-native ] || [ "$ENGINE" = ecapa ]; then
+            python -m pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          fi
+          if [ "$ENGINE" = whisper-native ]; then
+            python -m pip install openai-whisper==20250625
+          elif [ "$ENGINE" = ecapa ]; then
+            python -m pip install speechbrain==1.0.3 'huggingface_hub<1'
+          elif [ "$ENGINE" = sensevoice ]; then
+            mkdir sense
+            base=https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+            curl -fL --retry 2 -o sense/model.int8.onnx "$base/model.int8.onnx"
+            curl -fL --retry 2 -o sense/tokens.txt "$base/tokens.txt"
+            echo 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51  sense/model.int8.onnx' | sha256sum -c
+            echo 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  sense/tokens.txt' | sha256sum -c
+          fi
+          python -m pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install speechbrain==1.0.3 'huggingface_hub<1'
+          python -m pip install pypinyin opencc-python-reimplemented
+          python -m pip freeze
+      - name: Matched-source public human speech inference
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import requests, io, hashlib, json, tarfile, csv, pathlib, time, math, collections, os, ast, webrtcvad
+          import numpy as np, soundfile as sf, sherpa_onnx as so
+          from scipy.signal import resample_poly
+          def out(**d): print(json.dumps(d,ensure_ascii=False,allow_nan=False),flush=True)
+          def get(url,**kw):
+              r=requests.get(url,timeout=(20,120),**kw);r.raise_for_status();return r
+          def filehash(data): return hashlib.sha256(data).hexdigest()
+          repo='google/fleurs'
+          rev='70bb2e84b976b7e960aa89f1c648e09c59f894dd'
+          out(kind='dataset',repo=repo,revision=rev,license='CC-BY-4.0',split='dev',scope='read speech, no speaker IDs, no natural mixed speech; not an independent heldout model test')
+          root=pathlib.Path('sherpa-onnx-whisper-tiny')
+          engine=os.environ['ENGINE']
+          if engine=='whisper-onnx':
+              model=so.SpokenLanguageIdentification(so.SpokenLanguageIdentificationConfig(whisper=so.SpokenLanguageIdentificationWhisperConfig(encoder=str(root/'tiny-encoder.int8.onnx'),decoder=str(root/'tiny-decoder.int8.onnx')),num_threads=2,provider='cpu'))
+              def infer(x):
+                  stream=model.create_stream();stream.accept_waveform(16000,x)
+                  return str(model.compute(stream)),None
+          elif engine=='sensevoice':
+              model=so.OfflineRecognizer.from_sense_voice(model='sense/model.int8.onnx',tokens='sense/tokens.txt',language='auto',use_itn=True,num_threads=2)
+              def infer(x):
+                  stream=model.create_stream();stream.accept_waveform(16000,x);model.decode_stream(stream)
+                  return str(stream.result.lang).replace('<|','').replace('|>',''),None
+          elif engine=='whisper-native':
+              import torch, whisper
+              torch.set_num_threads(2)
+              model=whisper.load_model('tiny',device='cpu',download_root='native')
+              out(kind='model',engine=engine,sha256=filehash(pathlib.Path('native/tiny.pt').read_bytes()))
+              def infer(x):
+                  mel=whisper.log_mel_spectrogram(whisper.pad_or_trim(x))
+                  _,scores=model.detect_language(mel)
+                  return max(scores,key=scores.get),scores
+          else:
+              import torch
+              from huggingface_hub import snapshot_download
+              from speechbrain.inference.classifiers import EncoderClassifier
+              torch.set_num_threads(2)
+              root=pathlib.Path(snapshot_download('speechbrain/lang-id-voxlingua107-ecapa',revision='0253049ae131d6a4be1c4f0d8b0ff483a0f8c8e9'))
+              for name,expected in [('embedding_model.ckpt','ab750d5c06d713477045fa798fab5d33e959dbc0dfe4de510a9a47844c79a19a'),('classifier.ckpt','a50d9024ff58d317031c9787d4c6c614d454a87a8ef32f9d36338cd3ff57adbc')]:
+                  assert filehash((root/name).read_bytes())==expected
+              labels={}
+              for line in (root/'label_encoder.txt').read_text().splitlines():
+                  if ' => ' in line:
+                      key,idx=line.rsplit(' => ',1)
+                      if idx.isdigit():
+                          v=ast.literal_eval(key)
+                          if isinstance(v,str) and ': ' in v: labels[int(idx)]=v.split(': ',1)[0]
+              model=EncoderClassifier.from_hparams(source=str(root),savedir='ecapa-local',run_opts={'device':'cpu'})
+              def infer(x):
+                  with torch.inference_mode():
+                      raw,score,index,label=model.classify_batch(torch.from_numpy(x.copy()).unsqueeze(0))
+                  prob=torch.softmax(raw.squeeze(),dim=0).cpu().numpy()
+                  return str(label[0]).split(': ',1)[0],{labels[i]:float(p) for i,p in enumerate(prob)}
+          def vad_frames(x):
+              vad=webrtcvad.Vad(2)
+              pcm=(np.clip(x,-1,1)*32767).astype('<i2')
+              return np.asarray([vad.is_speech(pcm[i:i+320].tobytes(),16000) for i in range(0,len(pcm)-319,320)],dtype=int)
+          for duration in (.4,.8,1.6):
+              x=np.zeros(round(duration*16000),dtype='float32')
+              label,scores=infer(x)
+              out(kind='silence',engine=engine,duration=duration,label=label,vad_fraction=float(vad_frames(x).mean()),scores=scores)
+          bank={'ko':[],'zh':[]}
+          counts=collections.defaultdict(lambda:[0,0])
+          for lang,config in [('ko','ko_kr')]:
+              base=f'https://huggingface.co/datasets/{repo}/resolve/{rev}/data/{config}'
+              table=get(base+'/dev.tsv').content
+              assert filehash(table)=={'ko_kr':'6b236de107c6a1672233f6d710d26adfdb55570a3e6e35aca9dc4ff2be01cea4','cmn_hans_cn':'6b4efd804b543048feb278db06f3b58b5ea171cdd4ba072e328ad630ca25384b'}[config]
+              out(kind='metadata',config=config,sha256=filehash(table))
+              rows=list(csv.reader(io.StringIO(table.decode('utf-8')),delimiter='\t'))
+              # Only non-Latin-script reference sentences selected, solely for evaluation corpus construction.
+              # No sentence or expected language passed to inference.
+              chosen=[]; seen=set(); gender_counts=collections.Counter()
+              for row in rows:
+                  if len(row)<7: continue
+                  ident,name,raw=row[:3]; gender=row[-1].strip().upper()
+                  if gender not in ('MALE','FEMALE') or gender_counts[gender]>=8 or ident in seen: continue
+                  if any('A'<=c<='Z' or 'a'<=c<='z' for c in raw):continue
+                  chosen.append((ident,name,gender,raw));seen.add(ident);gender_counts[gender]+=1
+                  if len(chosen)==16:break
+              assert len(chosen)==16 and gender_counts=={'MALE':8,'FEMALE':8},gender_counts
+              archive=pathlib.Path(config+'.tar.gz')
+              h=hashlib.sha256()
+              with get(base+'/audio/dev.tar.gz',stream=True) as r,archive.open('wb') as f:
+                  for c in r.iter_content(1048576):
+                      f.write(c);h.update(c)
+              assert h.hexdigest()=={'ko_kr':'496edcb5323e75b4a2830f5b5623684a0baf86d3728101853fd4fe503372157c','cmn_hans_cn':'3bc33212d5974eef7feb04bc4792458d6cd7e14ff10a1a24772f3c45ea87a822'}[config]
+              out(kind='archive',config=config,sha256=h.hexdigest())
+              wanted={name:(ident,gender,raw) for ident,name,gender,raw in chosen}
+              found=set()
+              with tarfile.open(archive,'r:gz') as tar:
+                  for member in tar:
+                      name=pathlib.PurePosixPath(member.name).name
+                      if not member.isfile() or name not in wanted:continue
+                      assert name not in found;found.add(name)
+                      data=tar.extractfile(member).read()
+                      x,sr=sf.read(io.BytesIO(data),dtype='float32',always_2d=True)
+                      x=x.mean(axis=1)
+                      if sr!=16000:
+                          g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype('float32')
+                      ident,gender,raw=wanted[name]
+                      out(kind='fixture',language=lang,gender=gender,source_id=ident,file=name,sha256=filehash(data),seconds=len(x)/16000)
+                      bank[lang].append((ident,x,raw))
+              assert found==set(wanted),(len(found),len(wanted))
+          import unicodedata,re
+          for lang in bank: bank[lang].sort(key=lambda v:v[0])
+          root=pathlib.Path('sherpa-onnx-whisper-tiny')
+          lid=so.SpokenLanguageIdentification(so.SpokenLanguageIdentificationConfig(whisper=so.SpokenLanguageIdentificationWhisperConfig(encoder=str(root/'tiny-encoder.int8.onnx'),decoder=str(root/'tiny-decoder.int8.onnx')),num_threads=2,provider='cpu'))
+          recognizers={k:so.OfflineRecognizer.from_sense_voice(model='sense/model.int8.onnx',tokens='sense/tokens.txt',language=k,use_itn=False,num_threads=2) for k in ('auto','ko','zh')}
+          import torch
+          from huggingface_hub import snapshot_download
+          from speechbrain.inference.classifiers import EncoderClassifier
+          torch.set_num_threads(2)
+          eroot=pathlib.Path(snapshot_download('speechbrain/lang-id-voxlingua107-ecapa',revision='0253049ae131d6a4be1c4f0d8b0ff483a0f8c8e9'))
+          for name,expected in [('embedding_model.ckpt','ab750d5c06d713477045fa798fab5d33e959dbc0dfe4de510a9a47844c79a19a'),('classifier.ckpt','a50d9024ff58d317031c9787d4c6c614d454a87a8ef32f9d36338cd3ff57adbc')]:
+              assert filehash((eroot/name).read_bytes())==expected
+          labels={}
+          for line in (eroot/'label_encoder.txt').read_text().splitlines():
+              if ' => ' in line:
+                  key,idx=line.rsplit(' => ',1)
+                  if idx.isdigit():
+                      v=ast.literal_eval(key)
+                      if isinstance(v,str) and ': ' in v: labels[v.split(': ',1)[0]]=int(idx)
+          ecapa=EncoderClassifier.from_hparams(source=str(eroot),savedir='ecapa-local',run_opts={'device':'cpu'})
+          calls=collections.Counter()
+          def extra(x):
+              with torch.inference_mode():
+                  raw,_,_,_=ecapa.classify_batch(torch.from_numpy(x.copy()).unsqueeze(0))
+                  p=torch.softmax(raw.squeeze(),dim=0).cpu().numpy()
+              ko,zh=float(p[labels['ko']]),float(p[labels['zh']])
+              m=recognizers['auto'];stream=m.create_stream();stream.accept_waveform(16000,x);m.decode_stream(stream)
+              calls['ecapa']+=1;calls['sense_lid']+=1
+              return ko,zh,str(stream.result.lang).replace('<|','').replace('|>','')
+          def asr(x,lang):
+              m=recognizers[lang];stream=m.create_stream();stream.accept_waveform(16000,x);m.decode_stream(stream);calls['asr']+=1
+              return stream.result.text
+          def lang_id(x):
+              stream=lid.create_stream();stream.accept_waveform(16000,x);calls['lid']+=1
+              return str(lid.compute(stream))
+          from pypinyin import pinyin,Style
+          from opencc import OpenCC
+          from collections import Counter
+          cc=OpenCC('t2s')
+          shard=int(os.environ['SHARD'])
+          sr=16000
+          def norm(t):return cc.convert(''.join(c for c in unicodedata.normalize('NFKC',t).lower() if c.isalnum()))
+          def han(t):return ''.join(c for c in norm(t) if '\u4e00'<=c<='\u9fff')
+          def hangul(t):return ''.join(c for c in t if '\uac00'<=c<='\ud7a3')
+          def correct(text,ref,kind):
+              z=norm(text)
+              if kind=='word':return z==norm(ref)
+              return len(z)==1 and '\u4e00'<=z<='\u9fff' and ref in pinyin(z,style=Style.TONE3,heteronym=True,neutral_tone_with_five=True)[0]
+          def edit(a,b):
+              d=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  q=[i]
+                  for j,y in enumerate(b,1):q.append(min(q[-1]+1,d[j]+1,d[j-1]+(x!=y)))
+                  d=q
+              return d[-1]
+          def decode_audio(data):
+              x,fs=sf.read(io.BytesIO(data),dtype='float32',always_2d=True);x=x.mean(axis=1)
+              if fs!=sr:
+                  g=math.gcd(fs,sr);x=resample_poly(x,sr//g,fs//g).astype('float32')
+              return x
+          # Fixed public source revisions; all references used only for corpus construction and scoring.
+          syrepo='real-ssb22/yali-voice';syrev='faf0bd8a1e121243d3ad3a5b380136787c018233'
+          syllables=['mai3','mai4','ma2','ma3','ma4','ni3','hao3','shi2','shi4','bu4','dui4','liang3']
+          inserts=[]
+          for p in syllables[3*shard:3*shard+3]:
+              data=get(f'https://huggingface.co/datasets/{syrepo}/resolve/{syrev}/wav-syllables/{p}.wav').content
+              inserts.append(('syllable',p,decode_audio(data),filehash(data)))
+          wr='MLCommons/ml_spoken_words';wv='0bc9df68e92fd6bb54176bf7eb29e2b9e97cb218'
+          wb=f'https://huggingface.co/datasets/{wr}/resolve/{wv}/data'
+          md=get(wb+'/splits/zh-CN/splits.tar.gz').content
+          assert filehash(md)=='f53de6cde75623e11bb18661190c6d932f917749bb28f85ffdbac21998c34021'
+          meta={}
+          with tarfile.open(fileobj=io.BytesIO(md),mode='r:gz') as t:
+              m=[m for m in t if m.isfile() and pathlib.PurePosixPath(m.name).name=='dev.csv'][0]
+              rows=csv.reader(io.StringIO(t.extractfile(m).read().decode('utf-8-sig')));next(rows)
+              for row in rows:
+                  if len(row)!=5:continue
+                  link,word,valid,spk,gender=row
+                  if valid.lower().strip() not in ('true','1','yes') or len(word)!=2 or not all('\u4e00'<=c<='\u9fff' for c in word):continue
+                  meta[pathlib.Path('_'.join(link.split('/'))).stem]=(word,spk)
+          data=get(wb+'/opus/zh-CN/dev/audio/0.tar.gz').content
+          assert filehash(data)=='0e766fc5ea226baf76052f49e6e036ac46ad8c0a0424237aac53be91ddeadcc4'
+          candidates=[]
+          with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as t:
+              for m in t:
+                  key=pathlib.PurePosixPath(m.name).stem
+                  if not m.isfile() or key not in meta:continue
+                  word,spk=meta[key];raw=t.extractfile(m).read()
+                  try:x=decode_audio(raw)
+                  except Exception:continue
+                  if .18<=len(x)/sr<=1.6:candidates.append((key,word,spk,x,filehash(raw)))
+          selected=[];used=set();speakers=set()
+          for key,word,spk,x,h in sorted(candidates,key=lambda v:hashlib.sha256(v[0].encode()).hexdigest()):
+              if word in used or spk in speakers:continue
+              selected.append(('word',word,x,h));used.add(word);speakers.add(spk)
+              if len(selected)==24:break
+          assert len(selected)==24
+          # Use second half of previous word corpus, different from first 12; already studied in isolated evaluation.
+          inserts+=selected[12+3*shard:15+3*shard]
+          # Blind scan: reference, fixture type, and edit locations never passed into this function.
+          def scan(x):
+              rows=[]
+              for width in (.4,.8,1.2):
+                  n=round(width*sr)
+                  for a in range(0,len(x)-n+1,3200):
+                      b=a+n;clip=x[a:b];vf=float(vad_frames(clip).mean())
+                      if vf<.15:continue
+                      w=lang_id(clip);ko,zh,sv=extra(clip);mass=ko+zh;r=zh/max(mass,1e-12)
+                      ec_strong=mass>=.5 and r>=.8
+                      votes=int(w=='zh')+int(sv=='zh')+int(ec_strong)
+                      # Scores are uncalibrated ranking features, not probabilities of being correct.
+                      score=votes+.5*r+.25*zh
+                      strict=votes>=2
+                      loose=(w=='zh' or sv=='zh' or (mass>=.02 and r>=.9))
+                      rows.append(dict(a=a,b=b,w=w,sv=sv,ko=ko,zh=zh,vf=vf,votes=votes,score=score,strict=strict,loose=loose))
+              ranked=sorted(rows,key=lambda z:(-z['score'],z['b']-z['a'],z['a']))
+              def choose(key):
+                  result=[]
+                  for z in ranked:
+                      if not z[key]:continue
+                      # nonmaximum suppression: overlapping windows not counted as independent proposals
+                      if any(max(0,min(z['b'],q['b'])-max(z['a'],q['a']))/max(1,min(z['b']-z['a'],q['b']-q['a']))>=.5 for q in result):continue
+                      result.append(z)
+                      if len(result)==3:break
+                  return result
+              return {key:choose(key) for key in ('strict','loose')},len(rows)
+          def assess(x,base,clean_ko,truth=None):
+              proposals,n=scan(x);outcomes={}
+              decoded={}
+              for policy,items in proposals.items():
+                  scores=[]
+                  for z in items:
+                      a,b=z['a'],z['b'];k=(a,b)
+                      if k not in decoded:decoded[k]=asr(x[a:b],'zh')
+                      t=decoded[k]
+                      row={**z,'a':a/sr,'b':b/sr,'zh_text':t}
+                      if truth:
+                          l,r,ref,kind=truth
+                          overlap=max(0,min(b,r)-max(a,l));iou=overlap/max(1,max(b,r)-min(a,l))
+                          row.update(iou=iou,coverage=overlap/(r-l),hit=iou>=.3 and overlap/(r-l)>=.5,content_correct=correct(t,ref,kind))
+                      scores.append(row)
+                  recon=base
+                  if items:
+                      a,b=items[0]['a'],items[0]['b']
+                      # Reconstruct using actual forced-language output, never the reference.
+                      recon=' '.join([asr(x[:a],'ko') if a>=3200 else '',decoded[(a,b)],asr(x[b:],'ko') if len(x)-b>=3200 else ''])
+                  outcomes[policy]={'proposals':scores,'reconstructed':recon,'ko_proxy_errors':edit(clean_ko,hangul(recon))}
+              return outcomes,n
+          # Select 3.2-second voice-active Korean crops without using ASR outputs.
+          # Each inserted example uses different public background index; paired controls reuse exact crop.
+          for i,(kind,ref,insert,h) in enumerate(inserts):
+              ident,source,raw=bank['ko'][(shard*4+i)%len(bank['ko'])]
+              n=round(3.2*sr);flags=vad_frames(source);nf=n//320
+              assert len(source)>=n
+              sums=np.convolve(flags,np.ones(nf,dtype=int),mode='valid');ties=np.flatnonzero(sums==sums.max())
+              a=int(ties[np.argmin(abs(ties*320-(len(source)-n)//2))])*320
+              clean=source[a:a+n].copy()
+              # Deterministic, non-grid-aligned splice. No silence or artificial language token added.
+              at=round([.93,1.47,2.11,1.19,1.73,2.23][i]*sr)
+              mixed=np.concatenate([clean[:at],insert,clean[at:]])
+              clean_text=asr(clean,'auto');clean_ko=hangul(clean_text)
+              base=asr(mixed,'auto')
+              iso=asr(insert,'zh')
+              control,cn=assess(clean,clean_text,clean_ko)
+              results,mn=assess(mixed,base,clean_ko,(at,at+len(insert),ref,kind))
+              out(kind='control',shard=shard,fixture=i,source_id=ident,background_sha256=filehash(clean.tobytes()),baseline=clean_text,scan_windows=cn,results=control)
+              out(kind='mixed',shard=shard,fixture=i,source_id=ident,insert_kind=kind,ref=ref,insert_sha256=h,truth=[at/sr,(at+len(insert))/sr],duration=len(insert)/sr,baseline=base,baseline_content=correct(han(base),ref,kind),isolated_zh=iso,isolated_content=correct(iso,ref,kind),baseline_ko_proxy_errors=edit(clean_ko,hangul(base)),ko_proxy_n=len(clean_ko),scan_windows=mn,results=results)
+          out(kind='complete',shard=shard,calls=dict(calls),initial_silence_calls=3,scope='public artificial splices, two-source speech; paired Korean crop ASR consistency is not reference CER; syllable phonetic compatibility not character accuracy or tone grading')
+          PY
