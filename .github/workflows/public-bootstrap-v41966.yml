@@ -1,0 +1,52 @@
+name: V41966 public SenseVoice local bootstrap
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-bootstrap-v41966.yml']
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Pinned public model
+        run: |
+          set -euo pipefail
+          mkdir -p models/sense
+          base=https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+          curl -fL --retry 2 -o models/sense/model.int8.onnx "$base/model.int8.onnx"
+          curl -fL --retry 2 -o models/sense/tokens.txt "$base/tokens.txt"
+          echo 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51  models/sense/model.int8.onnx' | sha256sum -c
+          echo 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  models/sense/tokens.txt' | sha256sum -c
+          (cd models && sha256sum sense/* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-sensevoice-int8
+          path: models/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+  wheels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Download public CPU wheels only
+        run: |
+          set -euo pipefail
+          mkdir wheelhouse
+          python -m pip download --only-binary=:all: --dest wheelhouse 'sherpa-onnx==2.0.3' 'opencc-python-reimplemented==0.1.7' 'pypinyin==0.55.0'
+          python -m venv smoke
+          smoke/bin/python -m pip install --no-index --find-links wheelhouse 'sherpa-onnx==2.0.3' 'opencc-python-reimplemented==0.1.7' 'pypinyin==0.55.0'
+          smoke/bin/python -c "import sherpa_onnx,opencc,pypinyin; print('PUBLIC_WHEEL_IMPORT_OK')"
+          (cd wheelhouse && sha256sum *.whl > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-sherpa-cp313-linux-wheels
+          path: wheelhouse/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
