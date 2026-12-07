@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   lid:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -21,12 +21,15 @@ jobs:
       HF_HUB_DISABLE_XET: '1'
       PYTHONUNBUFFERED: '1'
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - name: Public fixtures and runtime
         shell: bash
         run: |
           set -euo pipefail
           python --version
-          python -m pip install numpy scipy soundfile huggingface_hub
+          python -m pip install 'numpy<2' scipy soundfile 'huggingface_hub<1'
           curl -fL --retry 2 -o audio.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/spoken-language-identification-test-wavs.tar.bz2
           sha256sum audio.tar.bz2
           tar xjf audio.tar.bz2
