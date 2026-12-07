@@ -1,0 +1,30 @@
+name: V41967 public Zipformer CTC offline bootstrap
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-ctc-bootstrap-v41967.yml']
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Download and verify public pinned CTC model
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 -o ctc.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03.tar.bz2
+          p=sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03
+          tar xjf ctc.tar.bz2 "$p/model.int8.onnx" "$p/tokens.txt"
+          echo "e291b9c468b651e2697caa09bc684326c3addc6a019e78eb537cfd1a8248ca07  $p/model.int8.onnx" | sha256sum -c
+          echo "6fed8c6c248516f38e7faa19404b57413e8ce259f1cbc1fa4aebc86eac32fdfd  $p/tokens.txt" | sha256sum -c
+          mkdir -p models/ctc
+          cp "$p/model.int8.onnx" "$p/tokens.txt" models/ctc/
+          (cd models && sha256sum ctc/* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-zipformer-ctc-int8-v41967
+          path: models/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
