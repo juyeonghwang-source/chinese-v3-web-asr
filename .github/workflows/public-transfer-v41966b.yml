@@ -1,0 +1,25 @@
+name: V41966 corrected public vocabulary transfer
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-transfer-v41966b.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Public vocabulary checksum
+        run: |
+          set -euo pipefail
+          mkdir probe
+          curl -fL --retry 2 -o probe/tokens.txt https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/tokens.txt
+          echo 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  probe/tokens.txt' | sha256sum -c
+          (cd probe && sha256sum tokens.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-vocabulary-transfer-probe
+          path: probe/
+          retention-days: 1
+          if-no-files-found: error
