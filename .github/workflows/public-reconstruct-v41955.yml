@@ -1,0 +1,286 @@
+name: V41955 consensus LID reconstruction and regression
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-reconstruct-v41955.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ENGINE: sensevoice
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Public dependencies and model
+        run: |
+          set -euo pipefail
+          python -m pip install 'numpy<2' scipy soundfile sherpa-onnx requests webrtcvad-wheels
+          curl -fL --retry 2 -o whisper.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2
+          echo 'c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1  whisper.tar.bz2' | sha256sum -c
+          tar xjf whisper.tar.bz2
+          if [ "$ENGINE" = whisper-native ] || [ "$ENGINE" = ecapa ]; then
+            python -m pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          fi
+          if [ "$ENGINE" = whisper-native ]; then
+            python -m pip install openai-whisper==20250625
+          elif [ "$ENGINE" = ecapa ]; then
+            python -m pip install speechbrain==1.0.3 'huggingface_hub<1'
+          elif [ "$ENGINE" = sensevoice ]; then
+            mkdir sense
+            base=https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+            curl -fL --retry 2 -o sense/model.int8.onnx "$base/model.int8.onnx"
+            curl -fL --retry 2 -o sense/tokens.txt "$base/tokens.txt"
+            echo 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51  sense/model.int8.onnx' | sha256sum -c
+            echo 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  sense/tokens.txt' | sha256sum -c
+          fi
+          python -m pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install speechbrain==1.0.3 'huggingface_hub<1'
+          python -m pip freeze
+      - name: Matched-source public human speech inference
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import requests, io, hashlib, json, tarfile, csv, pathlib, time, math, collections, os, ast, webrtcvad
+          import numpy as np, soundfile as sf, sherpa_onnx as so
+          from scipy.signal import resample_poly
+          def out(**d): print(json.dumps(d,ensure_ascii=False,allow_nan=False),flush=True)
+          def get(url,**kw):
+              r=requests.get(url,timeout=(20,120),**kw);r.raise_for_status();return r
+          def filehash(data): return hashlib.sha256(data).hexdigest()
+          repo='google/fleurs'
+          rev='70bb2e84b976b7e960aa89f1c648e09c59f894dd'
+          out(kind='dataset',repo=repo,revision=rev,license='CC-BY-4.0',split='dev',scope='read speech, no speaker IDs, no natural mixed speech; not an independent heldout model test')
+          root=pathlib.Path('sherpa-onnx-whisper-tiny')
+          engine=os.environ['ENGINE']
+          if engine=='whisper-onnx':
+              model=so.SpokenLanguageIdentification(so.SpokenLanguageIdentificationConfig(whisper=so.SpokenLanguageIdentificationWhisperConfig(encoder=str(root/'tiny-encoder.int8.onnx'),decoder=str(root/'tiny-decoder.int8.onnx')),num_threads=2,provider='cpu'))
+              def infer(x):
+                  stream=model.create_stream();stream.accept_waveform(16000,x)
+                  return str(model.compute(stream)),None
+          elif engine=='sensevoice':
+              model=so.OfflineRecognizer.from_sense_voice(model='sense/model.int8.onnx',tokens='sense/tokens.txt',language='auto',use_itn=True,num_threads=2)
+              def infer(x):
+                  stream=model.create_stream();stream.accept_waveform(16000,x);model.decode_stream(stream)
+                  return str(stream.result.lang).replace('<|','').replace('|>',''),None
+          elif engine=='whisper-native':
+              import torch, whisper
+              torch.set_num_threads(2)
+              model=whisper.load_model('tiny',device='cpu',download_root='native')
+              out(kind='model',engine=engine,sha256=filehash(pathlib.Path('native/tiny.pt').read_bytes()))
+              def infer(x):
+                  mel=whisper.log_mel_spectrogram(whisper.pad_or_trim(x))
+                  _,scores=model.detect_language(mel)
+                  return max(scores,key=scores.get),scores
+          else:
+              import torch
+              from huggingface_hub import snapshot_download
+              from speechbrain.inference.classifiers import EncoderClassifier
+              torch.set_num_threads(2)
+              root=pathlib.Path(snapshot_download('speechbrain/lang-id-voxlingua107-ecapa',revision='0253049ae131d6a4be1c4f0d8b0ff483a0f8c8e9'))
+              for name,expected in [('embedding_model.ckpt','ab750d5c06d713477045fa798fab5d33e959dbc0dfe4de510a9a47844c79a19a'),('classifier.ckpt','a50d9024ff58d317031c9787d4c6c614d454a87a8ef32f9d36338cd3ff57adbc')]:
+                  assert filehash((root/name).read_bytes())==expected
+              labels={}
+              for line in (root/'label_encoder.txt').read_text().splitlines():
+                  if ' => ' in line:
+                      key,idx=line.rsplit(' => ',1)
+                      if idx.isdigit():
+                          v=ast.literal_eval(key)
+                          if isinstance(v,str) and ': ' in v: labels[int(idx)]=v.split(': ',1)[0]
+              model=EncoderClassifier.from_hparams(source=str(root),savedir='ecapa-local',run_opts={'device':'cpu'})
+              def infer(x):
+                  with torch.inference_mode():
+                      raw,score,index,label=model.classify_batch(torch.from_numpy(x.copy()).unsqueeze(0))
+                  prob=torch.softmax(raw.squeeze(),dim=0).cpu().numpy()
+                  return str(label[0]).split(': ',1)[0],{labels[i]:float(p) for i,p in enumerate(prob)}
+          def vad_frames(x):
+              vad=webrtcvad.Vad(2)
+              pcm=(np.clip(x,-1,1)*32767).astype('<i2')
+              return np.asarray([vad.is_speech(pcm[i:i+320].tobytes(),16000) for i in range(0,len(pcm)-319,320)],dtype=int)
+          for duration in (.4,.8,1.6):
+              x=np.zeros(round(duration*16000),dtype='float32')
+              label,scores=infer(x)
+              out(kind='silence',engine=engine,duration=duration,label=label,vad_fraction=float(vad_frames(x).mean()),scores=scores)
+          bank={'ko':[],'zh':[]}
+          counts=collections.defaultdict(lambda:[0,0])
+          for lang,config in [('ko','ko_kr'),('zh','cmn_hans_cn')]:
+              base=f'https://huggingface.co/datasets/{repo}/resolve/{rev}/data/{config}'
+              table=get(base+'/dev.tsv').content
+              assert filehash(table)=={'ko_kr':'6b236de107c6a1672233f6d710d26adfdb55570a3e6e35aca9dc4ff2be01cea4','cmn_hans_cn':'6b4efd804b543048feb278db06f3b58b5ea171cdd4ba072e328ad630ca25384b'}[config]
+              out(kind='metadata',config=config,sha256=filehash(table))
+              rows=list(csv.reader(io.StringIO(table.decode('utf-8')),delimiter='\t'))
+              # Only non-Latin-script reference sentences selected, solely for evaluation corpus construction.
+              # No sentence or expected language passed to inference.
+              chosen=[]; seen=set(); gender_counts=collections.Counter()
+              for row in rows:
+                  if len(row)<7: continue
+                  ident,name,raw=row[:3]; gender=row[-1].strip().upper()
+                  if gender not in ('MALE','FEMALE') or gender_counts[gender]>=8 or ident in seen: continue
+                  if any('A'<=c<='Z' or 'a'<=c<='z' for c in raw):continue
+                  chosen.append((ident,name,gender,raw));seen.add(ident);gender_counts[gender]+=1
+                  if len(chosen)==16:break
+              assert len(chosen)==16 and gender_counts=={'MALE':8,'FEMALE':8},gender_counts
+              archive=pathlib.Path(config+'.tar.gz')
+              h=hashlib.sha256()
+              with get(base+'/audio/dev.tar.gz',stream=True) as r,archive.open('wb') as f:
+                  for c in r.iter_content(1048576):
+                      f.write(c);h.update(c)
+              assert h.hexdigest()=={'ko_kr':'496edcb5323e75b4a2830f5b5623684a0baf86d3728101853fd4fe503372157c','cmn_hans_cn':'3bc33212d5974eef7feb04bc4792458d6cd7e14ff10a1a24772f3c45ea87a822'}[config]
+              out(kind='archive',config=config,sha256=h.hexdigest())
+              wanted={name:(ident,gender,raw) for ident,name,gender,raw in chosen}
+              found=set()
+              with tarfile.open(archive,'r:gz') as tar:
+                  for member in tar:
+                      name=pathlib.PurePosixPath(member.name).name
+                      if not member.isfile() or name not in wanted:continue
+                      assert name not in found;found.add(name)
+                      data=tar.extractfile(member).read()
+                      x,sr=sf.read(io.BytesIO(data),dtype='float32',always_2d=True)
+                      x=x.mean(axis=1)
+                      if sr!=16000:
+                          g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype('float32')
+                      ident,gender,raw=wanted[name]
+                      out(kind='fixture',language=lang,gender=gender,source_id=ident,file=name,sha256=filehash(data),seconds=len(x)/16000)
+                      bank[lang].append((ident,x,raw))
+              assert found==set(wanted),(len(found),len(wanted))
+          import unicodedata,re
+          for lang in bank: bank[lang].sort(key=lambda v:v[0])
+          root=pathlib.Path('sherpa-onnx-whisper-tiny')
+          lid=so.SpokenLanguageIdentification(so.SpokenLanguageIdentificationConfig(whisper=so.SpokenLanguageIdentificationWhisperConfig(encoder=str(root/'tiny-encoder.int8.onnx'),decoder=str(root/'tiny-decoder.int8.onnx')),num_threads=2,provider='cpu'))
+          recognizers={k:so.OfflineRecognizer.from_sense_voice(model='sense/model.int8.onnx',tokens='sense/tokens.txt',language=k,use_itn=False,num_threads=2) for k in ('auto','ko','zh')}
+          import torch
+          from huggingface_hub import snapshot_download
+          from speechbrain.inference.classifiers import EncoderClassifier
+          torch.set_num_threads(2)
+          eroot=pathlib.Path(snapshot_download('speechbrain/lang-id-voxlingua107-ecapa',revision='0253049ae131d6a4be1c4f0d8b0ff483a0f8c8e9'))
+          for name,expected in [('embedding_model.ckpt','ab750d5c06d713477045fa798fab5d33e959dbc0dfe4de510a9a47844c79a19a'),('classifier.ckpt','a50d9024ff58d317031c9787d4c6c614d454a87a8ef32f9d36338cd3ff57adbc')]:
+              assert filehash((eroot/name).read_bytes())==expected
+          labels={}
+          for line in (eroot/'label_encoder.txt').read_text().splitlines():
+              if ' => ' in line:
+                  key,idx=line.rsplit(' => ',1)
+                  if idx.isdigit():
+                      v=ast.literal_eval(key)
+                      if isinstance(v,str) and ': ' in v: labels[v.split(': ',1)[0]]=int(idx)
+          ecapa=EncoderClassifier.from_hparams(source=str(eroot),savedir='ecapa-local',run_opts={'device':'cpu'})
+          calls=collections.Counter()
+          def extra(x):
+              with torch.inference_mode():
+                  raw,_,_,_=ecapa.classify_batch(torch.from_numpy(x.copy()).unsqueeze(0))
+                  p=torch.softmax(raw.squeeze(),dim=0).cpu().numpy()
+              ko,zh=float(p[labels['ko']]),float(p[labels['zh']])
+              m=recognizers['auto'];stream=m.create_stream();stream.accept_waveform(16000,x);m.decode_stream(stream)
+              calls['ecapa']+=1;calls['sense_lid']+=1
+              return ko,zh,str(stream.result.lang).replace('<|','').replace('|>','')
+          def asr(x,lang):
+              m=recognizers[lang];stream=m.create_stream();stream.accept_waveform(16000,x);m.decode_stream(stream);calls['asr']+=1
+              return stream.result.text
+          def lang_id(x):
+              stream=lid.create_stream();stream.accept_waveform(16000,x);calls['lid']+=1
+              return str(lid.compute(stream))
+          def predict(x):
+              # Fixed before running, not optimized on reference. 0.2 s hop, agreement between 0.8 and 1.6 s.
+              sr=16000;hop=3200;records=[]
+              for c in range(hop//2,len(x),hop):
+                  results={}
+                  for width in (.4,.8,1.6):
+                      n=round(width*sr);a=max(0,c-n//2);b=min(len(x),c+n//2)
+                      clip=x[a:b]
+                      flags=vad_frames(clip)
+                      results[str(width)]=lang_id(clip) if len(flags) and flags.mean()>=.4 and len(clip)>=3200 else 'unknown'
+                  a,b,d=(results[k] for k in ('0.4','0.8','1.6'))
+                  label=b if b==d and b in ('ko','zh') else b if a==b and b in ('ko','zh') else 'unknown'
+                  # Fixed consensus: independent ECAPA/SenseVoice agreement with Whisper.
+                  # Short candidate may survive a dominant-language 1.6s context.
+                  details={}
+                  for width in (.4,.8,1.6):
+                      if results[str(width)]=='unknown':continue
+                      n=round(width*sr);clip=x[max(0,c-n//2):min(len(x),c+n//2)]
+                      ko,zh,sv=extra(clip)
+                      mass=ko+zh;ratio=max(ko,zh)/max(mass,1e-12)
+                      el='ko' if ko>zh else 'zh'
+                      details[str(width)]={'ko':ko,'zh':zh,'sv':sv,'ec':el,'mass':mass,'ratio':ratio}
+                  def votes(width):
+                      q=details.get(width)
+                      if q is None:return []
+                      return [results[width],q['sv'],q['ec'] if q['mass']>=.5 and q['ratio']>=.8 else 'unknown']
+                  def consensus(width,k):return votes(width).count(k)>=2
+                  strong=[k for k in ('ko','zh') if consensus('0.8',k) and consensus('1.6',k)]
+                  short=[k for k in ('ko','zh') if consensus('0.4',k) and consensus('0.8',k)]
+                  # Conservative policy uses agreeing 0.8/1.6s evidence; short policy allows 0.4/0.8.
+                  robust=strong[0] if len(strong)==1 else 'unknown'
+                  agile=short[0] if len(short)==1 else robust
+                  records.append({'time':c/sr,'label':label,'robust':robust,'agile':agile,'windows':results,'extra':details})
+              return records
+          def segments(records,key):
+              groups=[];i=0
+              minrun=3 if key=='robust' else 2
+              while i<len(records):
+                  j=i+1
+                  while j<len(records) and records[j][key]==records[i][key]:j+=1
+                  if j-i>=minrun and records[i][key] in ('ko','zh'):
+                      row=[records[i][key],records[i]['time'],records[j-1]['time']]
+                      if groups and groups[-1][0]==row[0]:groups[-1][2]=row[2]
+                      else:groups.append(row)
+                  i=j
+              boundaries=[(groups[i][2]+groups[i+1][1])/2 for i in range(len(groups)-1)]
+              return groups,boundaries
+          def reconstruct(x,base,records,key):
+              g,bd=segments(records,key)
+              if not bd:return base,g,bd
+              ends=[0]+[round(t*16000) for t in bd]+[len(x)]
+              return ' '.join(asr(x[l:r],row[0]) for l,r,row in zip(ends,ends[1:],g)),g,bd
+          def norm(t,script=None):
+              t=unicodedata.normalize('NFKC',t).lower()
+              if script=='ko':return ''.join(c for c in t if '\uac00'<=c<='\ud7a3')
+              if script=='zh':return ''.join(c for c in t if '\u4e00'<=c<='\u9fff')
+              return ''.join(c for c in t if c.isalnum())
+          def ed(a,b):
+              d=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  row=[i]
+                  for j,y in enumerate(b,1):row.append(min(row[-1]+1,d[j]+1,d[j-1]+(x!=y)))
+                  d=row
+              return d[-1]
+          def metrics(ref,text):
+              return {k:{'n':len(norm(ref,k if k!='all' else None)),'errors':ed(norm(ref,k if k!='all' else None),norm(text,k if k!='all' else None))} for k in ('all','ko','zh')}
+          # Existing reconstruction development pairs 0..3; new pairs 4..7 from same public corpus.
+          # These new pairs were previously used in monolingual LID but not in reconstruction evaluation.
+          for idx in range(8):
+              cohort='repeat' if idx<4 else 'new_reconstruction'
+              for outer,inner in [('ko','zh'),('zh','ko')]:
+                  a,ax,at=bank[outer][idx];b,bx,bt=bank[inner][idx]
+                  x=np.concatenate([ax,bx]);truth=len(ax)/16000
+                  records=predict(x);base=asr(x,'auto');ref=at+' '+bt
+                  results={}
+                  for key in ('label','robust','agile'):
+                      tr,g,bd=reconstruct(x,base,records,key)
+                      results[key]={'text':tr,'groups':g,'detected':bd,'metrics':metrics(ref,tr)}
+                  oracle=asr(ax,outer)+' '+asr(bx,inner)
+                  out(kind='full_splice',cohort=cohort,fixture=f'{outer}-{inner}-{idx}',source_ids=[a,b],boundary=truth,baseline=metrics(ref,base),oracle=metrics(ref,oracle),results=results)
+                  if idx in (0,1,4,5):
+                      for dur in (.4,.8,1.6):
+                          n=round(dur*16000);center=(len(bx)-n)//2
+                          side=round(1.6*16000);start=(len(ax)-2*side)//2
+                          if start<0 or center<0:continue
+                          y=np.concatenate([ax[start:start+side],bx[center:center+n],ax[start+side:start+2*side]])
+                          rs=predict(y)
+                          out(kind='short_splice',cohort=cohort,fixture=f'{outer}-{inner}-{idx}-{dur}',inner=inner,boundaries=[1.6,1.6+dur],results={key:dict(zip(('groups','detected'),segments(rs,key))) for key in ('label','robust','agile')})
+          for lang in ('ko','zh'):
+              for idx in range(8):
+                  ident,x,ref=bank[lang][idx];rs=predict(x);base=asr(x,'auto')
+                  results={}
+                  for key in ('label','robust','agile'):
+                      tr,g,bd=reconstruct(x,base,rs,key)
+                      results[key]={'groups':g,'detected':bd,'metrics':metrics(ref,tr)}
+                  out(kind='monolingual',cohort='repeat' if idx<4 else 'new_reconstruction',language=lang,source_id=ident,baseline=metrics(ref,base),results=results)
+          out(kind='complete',calls=dict(calls),initial_silence_calls=3,scope='public constructed joins, no private data; consensus thresholds experimental; not independent natural short word evaluation')
+          PY
