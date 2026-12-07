@@ -1,0 +1,148 @@
+name: V41968 public Qwen offline bootstrap
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-qwen-bootstrap-v41968.yml']
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Public model pinned download and verification
+        run: |
+          set -euo pipefail
+          python -m pip install 'huggingface-hub==0.36.2'
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import hashlib,json,shutil
+          repo='Qwen/Qwen3-ASR-0.6B'
+          rev='5eb144179a02acc5e5ba31e748d22b0cf3e303b0'
+          info=HfApi().model_info(repo,revision=rev,files_metadata=True)
+          assert info.sha==rev
+          root=Path('qwen');root.mkdir()
+          path=Path(snapshot_download(repo,revision=rev,allow_patterns=['*.json','*.safetensors','*.txt','*.model','*.tiktoken','*.jinja','LICENSE*','README.md']))
+          rows=[]
+          for f in sorted(path.rglob('*')):
+              if not f.is_file():continue
+              rel=f.relative_to(path).as_posix()
+              meta=next(s for s in info.siblings if s.rfilename==rel)
+              with f.open('rb') as z: h=hashlib.file_digest(z,'sha256').hexdigest()
+              if meta.lfs: assert h==meta.lfs.sha256,(rel,h,meta.lfs.sha256)
+              assert meta.size is None or meta.size==f.stat().st_size
+              dest=root/rel;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(f,dest)
+              rows.append({'path':rel,'bytes':f.stat().st_size,'sha256':h,'upstream_lfs_verified':bool(meta.lfs)})
+          assert any(r['path'].endswith('.safetensors') and r['upstream_lfs_verified'] for r in rows)
+          assert (root/'config.json').exists()
+          Path('MODEL_MANIFEST.json').write_text(json.dumps({'repo':repo,'revision':rev,'files':rows},indent=2))
+          print('PUBLIC_MODEL_BYTES',sum(r['bytes'] for r in rows))
+          PY
+          mkdir parts
+          tar -cf qwen.tar qwen MODEL_MANIFEST.json
+          split -b 250M -d -a 2 qwen.tar parts/qwen.part
+          test "$(find parts -name 'qwen.part*' | wc -l)" -le 8
+          (cd parts && sha256sum qwen.part* > SHA256SUMS)
+          ls -lh parts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-qwen-v41968-manifest
+          path: |
+            MODEL_MANIFEST.json
+            parts/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('parts/qwen.part00') != '' }}
+        with:
+          name: public-qwen-v41968-part00
+          path: parts/qwen.part00
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('parts/qwen.part01') != '' }}
+        with:
+          name: public-qwen-v41968-part01
+          path: parts/qwen.part01
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('parts/qwen.part02') != '' }}
+        with:
+          name: public-qwen-v41968-part02
+          path: parts/qwen.part02
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('parts/qwen.part03') != '' }}
+        with:
+          name: public-qwen-v41968-part03
+          path: parts/qwen.part03
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('parts/qwen.part04') != '' }}
+        with:
+          name: public-qwen-v41968-part04
+          path: parts/qwen.part04
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('parts/qwen.part05') != '' }}
+        with:
+          name: public-qwen-v41968-part05
+          path: parts/qwen.part05
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('parts/qwen.part06') != '' }}
+        with:
+          name: public-qwen-v41968-part06
+          path: parts/qwen.part06
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('parts/qwen.part07') != '' }}
+        with:
+          name: public-qwen-v41968-part07
+          path: parts/qwen.part07
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+  wheels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Download public Python wheels compatible with existing CPU torch
+        run: |
+          set -euo pipefail
+          mkdir wheelhouse
+          python -m pip download --only-binary=:all: --no-deps --dest wheelhouse 'qwen-asr==0.0.6' 'transformers==4.57.6' 'huggingface-hub==0.36.2' 'tokenizers==0.22.2' 'accelerate==1.12.0' 'qwen-omni-utils==0.0.9' 'av==18.1.1' 'nagisa==0.2.11' 'soynlp==0.0.493'
+          for pkg in 'dyNET38==2.2' 'sox==1.5.0'; do
+            python -m pip download --only-binary=:all: --no-deps --dest wheelhouse "$pkg" || echo "OPTIONAL_WHEEL_UNAVAILABLE $pkg"
+          done
+          (cd wheelhouse && sha256sum *.whl > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-qwen-v41968-wheels
+          path: wheelhouse/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
