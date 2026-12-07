@@ -1,0 +1,224 @@
+name: V41957 short Mandarin ASR model comparison
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-words-v41957.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [whisper-base, whisper-small, zipformer-ctc, qwen]
+    env:
+      TARGET: ${{ matrix.engine }}
+      ENGINE: sensevoice
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Public dependencies and model
+        run: |
+          set -euo pipefail
+          python -m pip install 'numpy<2' scipy soundfile sherpa-onnx requests webrtcvad-wheels
+          curl -fL --retry 2 -o whisper.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2
+          echo 'c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1  whisper.tar.bz2' | sha256sum -c
+          tar xjf whisper.tar.bz2
+          if [ "$ENGINE" = whisper-native ] || [ "$ENGINE" = ecapa ]; then
+            python -m pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          fi
+          if [ "$ENGINE" = whisper-native ]; then
+            python -m pip install openai-whisper==20250625
+          elif [ "$ENGINE" = ecapa ]; then
+            python -m pip install speechbrain==1.0.3 'huggingface_hub<1'
+          elif [ "$ENGINE" = sensevoice ]; then
+            mkdir sense
+            base=https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+            curl -fL --retry 2 -o sense/model.int8.onnx "$base/model.int8.onnx"
+            curl -fL --retry 2 -o sense/tokens.txt "$base/tokens.txt"
+            echo 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51  sense/model.int8.onnx' | sha256sum -c
+            echo 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  sense/tokens.txt' | sha256sum -c
+          fi
+          python -m pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install speechbrain==1.0.3 'huggingface_hub<1'
+          if [ "$TARGET" = qwen ]; then
+            python -m pip install qwen-asr
+          elif [ "$TARGET" = zipformer-ctc ]; then
+            curl -fL --retry 2 -o zipformer.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03.tar.bz2
+            sha256sum zipformer.tar.bz2
+            tar xjf zipformer.tar.bz2
+          else
+            python -m pip install openai-whisper==20250625
+          fi
+          python -m pip install opencc-python-reimplemented
+          python -m pip freeze
+      - name: Matched-source public human speech inference
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import requests, io, hashlib, json, tarfile, csv, pathlib, time, math, collections, os, ast, webrtcvad
+          import numpy as np, soundfile as sf, sherpa_onnx as so
+          from scipy.signal import resample_poly
+          def out(**d): print(json.dumps(d,ensure_ascii=False,allow_nan=False),flush=True)
+          def get(url,**kw):
+              r=requests.get(url,timeout=(20,120),**kw);r.raise_for_status();return r
+          def filehash(data): return hashlib.sha256(data).hexdigest()
+          repo='google/fleurs'
+          rev='70bb2e84b976b7e960aa89f1c648e09c59f894dd'
+          out(kind='dataset',repo=repo,revision=rev,license='CC-BY-4.0',split='dev',scope='read speech, no speaker IDs, no natural mixed speech; not an independent heldout model test')
+          root=pathlib.Path('sherpa-onnx-whisper-tiny')
+          engine=os.environ['ENGINE']
+          if engine=='whisper-onnx':
+              model=so.SpokenLanguageIdentification(so.SpokenLanguageIdentificationConfig(whisper=so.SpokenLanguageIdentificationWhisperConfig(encoder=str(root/'tiny-encoder.int8.onnx'),decoder=str(root/'tiny-decoder.int8.onnx')),num_threads=2,provider='cpu'))
+              def infer(x):
+                  stream=model.create_stream();stream.accept_waveform(16000,x)
+                  return str(model.compute(stream)),None
+          elif engine=='sensevoice':
+              model=so.OfflineRecognizer.from_sense_voice(model='sense/model.int8.onnx',tokens='sense/tokens.txt',language='auto',use_itn=True,num_threads=2)
+              def infer(x):
+                  stream=model.create_stream();stream.accept_waveform(16000,x);model.decode_stream(stream)
+                  return str(stream.result.lang).replace('<|','').replace('|>',''),None
+          elif engine=='whisper-native':
+              import torch, whisper
+              torch.set_num_threads(2)
+              model=whisper.load_model('tiny',device='cpu',download_root='native')
+              out(kind='model',engine=engine,sha256=filehash(pathlib.Path('native/tiny.pt').read_bytes()))
+              def infer(x):
+                  mel=whisper.log_mel_spectrogram(whisper.pad_or_trim(x))
+                  _,scores=model.detect_language(mel)
+                  return max(scores,key=scores.get),scores
+          else:
+              import torch
+              from huggingface_hub import snapshot_download
+              from speechbrain.inference.classifiers import EncoderClassifier
+              torch.set_num_threads(2)
+              root=pathlib.Path(snapshot_download('speechbrain/lang-id-voxlingua107-ecapa',revision='0253049ae131d6a4be1c4f0d8b0ff483a0f8c8e9'))
+              for name,expected in [('embedding_model.ckpt','ab750d5c06d713477045fa798fab5d33e959dbc0dfe4de510a9a47844c79a19a'),('classifier.ckpt','a50d9024ff58d317031c9787d4c6c614d454a87a8ef32f9d36338cd3ff57adbc')]:
+                  assert filehash((root/name).read_bytes())==expected
+              labels={}
+              for line in (root/'label_encoder.txt').read_text().splitlines():
+                  if ' => ' in line:
+                      key,idx=line.rsplit(' => ',1)
+                      if idx.isdigit():
+                          v=ast.literal_eval(key)
+                          if isinstance(v,str) and ': ' in v: labels[int(idx)]=v.split(': ',1)[0]
+              model=EncoderClassifier.from_hparams(source=str(root),savedir='ecapa-local',run_opts={'device':'cpu'})
+              def infer(x):
+                  with torch.inference_mode():
+                      raw,score,index,label=model.classify_batch(torch.from_numpy(x.copy()).unsqueeze(0))
+                  prob=torch.softmax(raw.squeeze(),dim=0).cpu().numpy()
+                  return str(label[0]).split(': ',1)[0],{labels[i]:float(p) for i,p in enumerate(prob)}
+          def vad_frames(x):
+              vad=webrtcvad.Vad(2)
+              pcm=(np.clip(x,-1,1)*32767).astype('<i2')
+              return np.asarray([vad.is_speech(pcm[i:i+320].tobytes(),16000) for i in range(0,len(pcm)-319,320)],dtype=int)
+          for duration in (.4,.8,1.6):
+              x=np.zeros(round(duration*16000),dtype='float32')
+              label,scores=infer(x)
+              out(kind='silence',engine=engine,duration=duration,label=label,vad_fraction=float(vad_frames(x).mean()),scores=scores)
+          import torch, unicodedata
+          from collections import Counter
+          from opencc import OpenCC
+          cc=OpenCC('t2s')
+          torch.set_num_threads(2)
+          target=os.environ['TARGET']
+          rec={k:so.OfflineRecognizer.from_sense_voice(model='sense/model.int8.onnx',tokens='sense/tokens.txt',language=k,use_itn=False,num_threads=2) for k in ('auto','zh')}
+          calls=Counter()
+          def asr(x,k):
+              m=rec[k];stream=m.create_stream();stream.accept_waveform(16000,x);m.decode_stream(stream);calls['sense']+=1
+              return stream.result.text
+          if target=='zipformer-ctc':
+              p=pathlib.Path('sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03')
+              for n in ['model.int8.onnx','tokens.txt']:
+                  out(kind='model',file=n,sha256=filehash((p/n).read_bytes()))
+              ctc=so.OfflineRecognizer.from_zipformer_ctc(model=str(p/'model.int8.onnx'),tokens=str(p/'tokens.txt'),num_threads=2)
+              def new_asr(x,lang):
+                  stream=ctc.create_stream();stream.accept_waveform(16000,x);ctc.decode_stream(stream)
+                  return stream.result.text
+              modes=['zh']
+          elif target=='qwen':
+              from qwen_asr import Qwen3ASRModel
+              from huggingface_hub import HfApi,snapshot_download
+              name='Qwen/Qwen3-ASR-0.6B'
+              rev=HfApi().model_info(name).sha
+              p=snapshot_download(name,revision=rev)
+              out(kind='model',repo=name,revision=rev)
+              q=Qwen3ASRModel.from_pretrained(p,dtype=torch.float32,device_map='cpu',max_inference_batch_size=1,max_new_tokens=32)
+              def new_asr(x,lang):
+                  return q.transcribe(audio=(x,16000),language='Chinese' if lang=='zh' else None)[0].text
+              modes=['auto','zh']
+          else:
+              import whisper
+              size=target.split('-')[1]
+              model=whisper.load_model(size,device='cpu',download_root='native')
+              out(kind='model',target=target,sha256=filehash(pathlib.Path('native',size+'.pt').read_bytes()))
+              def new_asr(x,lang):
+                  return model.transcribe(x,language=None if lang=='auto' else 'zh',task='transcribe',fp16=False,temperature=0,condition_on_previous_text=False,verbose=None)['text']
+              modes=['auto','zh']
+          def norm(t):return ''.join(c for c in unicodedata.normalize('NFKC',t).lower() if c.isalnum())
+          def simp(t):return cc.convert(norm(t))
+          repo='MLCommons/ml_spoken_words'
+          rev='0bc9df68e92fd6bb54176bf7eb29e2b9e97cb218'
+          base=f'https://huggingface.co/datasets/{repo}/resolve/{rev}/data'
+          md=get(base+'/splits/zh-CN/splits.tar.gz').content
+          assert filehash(md)=='f53de6cde75623e11bb18661190c6d932f917749bb28f85ffdbac21998c34021'
+          out(kind='source',repo=repo,revision=rev,split='dev',license='CC-BY-4.0',metadata_sha256=filehash(md),note='human word clips from forced alignment; exact word content independently unverified')
+          meta={}
+          with tarfile.open(fileobj=io.BytesIO(md),mode='r:gz') as t:
+              candidates=[m for m in t if m.isfile() and pathlib.PurePosixPath(m.name).name=='dev.csv']
+              assert len(candidates)==1,[m.name for m in candidates]
+              rows=csv.reader(io.StringIO(t.extractfile(candidates[0]).read().decode('utf-8-sig')))
+              header=next(rows);out(kind='header',columns=header)
+              for row in rows:
+                  if len(row)!=5:continue
+                  link,word,valid,spk,gender=row
+                  if valid.lower().strip() not in ('true','1','yes'):continue
+                  if len(word) not in (1,2) or not all('\u4e00'<=c<='\u9fff' for c in word):continue
+                  key=pathlib.Path('_'.join(link.split('/'))).stem
+                  meta[key]=(word,spk,gender)
+          out(kind='metadata_count',eligible=len(meta))
+          assert meta
+          num=int(get(base+'/opus/zh-CN/dev/n_files.txt').text.strip())
+          candidates=[]
+          for i in range(min(num,3)):
+              data=get(base+f'/opus/zh-CN/dev/audio/{i}.tar.gz').content
+              out(kind='archive',index=i,sha256=filehash(data),bytes=len(data))
+              with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as t:
+                  for m in t:
+                      if not m.isfile():continue
+                      key=pathlib.PurePosixPath(m.name).stem
+                      if key not in meta:continue
+                      word,spk,gender=meta[key]
+                      raw=t.extractfile(m).read()
+                      try: x,sr=sf.read(io.BytesIO(raw),dtype='float32',always_2d=True)
+                      except Exception:continue
+                      x=x.mean(axis=1)
+                      if sr!=16000:
+                          g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype('float32')
+                      if not .18<=len(x)/16000<=1.6:continue
+                      candidates.append((key,word,spk,gender,x,filehash(raw)))
+              if len(candidates)>=150:break
+          selected=[];used=set();speakers=set();count=Counter()
+          # Deterministic ordering and distinct speaker/word. Never select on recognition output.
+          for key,word,spk,gender,x,h in sorted(candidates,key=lambda v:hashlib.sha256(v[0].encode()).hexdigest()):
+              if word in used or spk in speakers or count[len(word)]>=24:continue
+              selected.append((key,word,spk,gender,x,h));used.add(word);speakers.add(spk);count[len(word)]+=1
+          out(kind='selection',counts=dict(count),unique_speakers=len(speakers),eligible=len(candidates))
+          assert len(selected)>=8,'insufficient eligible public word samples'
+          for key,word,spk,gender,x,h in selected:
+              start=time.perf_counter();a=asr(x,'auto');f=asr(x,'zh')
+              results={}
+              for mode in modes:
+                  t=time.perf_counter();v=new_asr(x,mode);calls['new_asr']+=1
+                  results[mode]={'text':v,'exact':norm(v)==word,'simplified_exact':simp(v)==simp(word),'ms':round((time.perf_counter()-t)*1000,2)}
+              out(kind='word',target=target,id_hash=hashlib.sha256(key.encode()).hexdigest(),word=word,nchars=len(word),audio_sha256=h,seconds=len(x)/16000,vad_fraction=float(vad_frames(x).mean()),auto=a,forced_zh=f,auto_exact=norm(a)==word,forced_exact=norm(f)==word,results=results)
+          out(kind='complete',target=target,calls=dict(calls),words=len(selected),scope='public isolated metadata-labelled words, no natural mixed speech, no user data')
+          PY
