@@ -1,0 +1,308 @@
+name: V41960 temporal candidate clustering and Korean veto
+on:
+  push:
+    branches: [lid-public-smoke-v41953]
+    paths: ['.github/workflows/public-cluster-v41960.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      SHARD: ${{ matrix.shard }}
+      ENGINE: sensevoice
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OMP_NUM_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Public dependencies and model
+        run: |
+          set -euo pipefail
+          python -m pip install 'numpy<2' scipy soundfile sherpa-onnx requests webrtcvad-wheels pypinyin opencc-python-reimplemented
+          mkdir sense
+          base=https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+          curl -fL --retry 2 -o sense/model.int8.onnx "$base/model.int8.onnx"
+          curl -fL --retry 2 -o sense/tokens.txt "$base/tokens.txt"
+          echo 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51  sense/model.int8.onnx' | sha256sum -c
+          echo 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  sense/tokens.txt' | sha256sum -c
+          curl -fL --retry 2 -o zipformer.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03.tar.bz2
+          tar xjf zipformer.tar.bz2
+          p=sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03
+          echo "e291b9c468b651e2697caa09bc684326c3addc6a019e78eb537cfd1a8248ca07  $p/model.int8.onnx" | sha256sum -c
+          echo "6fed8c6c248516f38e7faa19404b57413e8ce259f1cbc1fa4aebc86eac32fdfd  $p/tokens.txt" | sha256sum -c
+          python -m pip freeze
+      - name: Matched-source public human speech inference
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import requests, io, hashlib, json, tarfile, csv, pathlib, time, math, collections, os, ast, webrtcvad
+          import numpy as np, soundfile as sf, sherpa_onnx as so
+          from scipy.signal import resample_poly
+          def out(**d): print(json.dumps(d,ensure_ascii=False,allow_nan=False),flush=True)
+          def get(url,**kw):
+              r=requests.get(url,timeout=(20,120),**kw);r.raise_for_status();return r
+          def filehash(data): return hashlib.sha256(data).hexdigest()
+          repo='google/fleurs'
+          rev='70bb2e84b976b7e960aa89f1c648e09c59f894dd'
+          out(kind='dataset',repo=repo,revision=rev,license='CC-BY-4.0',split='dev',scope='read speech, no speaker IDs, no natural mixed speech; not an independent heldout model test')
+          def vad_frames(x):
+              vad=webrtcvad.Vad(2)
+              pcm=(np.clip(x,-1,1)*32767).astype('<i2')
+              return np.asarray([vad.is_speech(pcm[i:i+320].tobytes(),16000) for i in range(0,len(pcm)-319,320)],dtype=int)
+          bank={'ko':[],'zh':[]}
+          counts=collections.defaultdict(lambda:[0,0])
+          for lang,config in [('ko','ko_kr')]:
+              base=f'https://huggingface.co/datasets/{repo}/resolve/{rev}/data/{config}'
+              table=get(base+'/dev.tsv').content
+              assert filehash(table)=={'ko_kr':'6b236de107c6a1672233f6d710d26adfdb55570a3e6e35aca9dc4ff2be01cea4','cmn_hans_cn':'6b4efd804b543048feb278db06f3b58b5ea171cdd4ba072e328ad630ca25384b'}[config]
+              out(kind='metadata',config=config,sha256=filehash(table))
+              rows=list(csv.reader(io.StringIO(table.decode('utf-8')),delimiter='\t'))
+              # Only non-Latin-script reference sentences selected, solely for evaluation corpus construction.
+              # No sentence or expected language passed to inference.
+              chosen=[]; seen=set(); gender_counts=collections.Counter()
+              for row in rows:
+                  if len(row)<7: continue
+                  ident,name,raw=row[:3]; gender=row[-1].strip().upper()
+                  if gender not in ('MALE','FEMALE') or gender_counts[gender]>=8 or ident in seen: continue
+                  if any('A'<=c<='Z' or 'a'<=c<='z' for c in raw):continue
+                  chosen.append((ident,name,gender,raw));seen.add(ident);gender_counts[gender]+=1
+                  if len(chosen)==16:break
+              assert len(chosen)==16 and gender_counts=={'MALE':8,'FEMALE':8},gender_counts
+              archive=pathlib.Path(config+'.tar.gz')
+              h=hashlib.sha256()
+              with get(base+'/audio/dev.tar.gz',stream=True) as r,archive.open('wb') as f:
+                  for c in r.iter_content(1048576):
+                      f.write(c);h.update(c)
+              assert h.hexdigest()=={'ko_kr':'496edcb5323e75b4a2830f5b5623684a0baf86d3728101853fd4fe503372157c','cmn_hans_cn':'3bc33212d5974eef7feb04bc4792458d6cd7e14ff10a1a24772f3c45ea87a822'}[config]
+              out(kind='archive',config=config,sha256=h.hexdigest())
+              wanted={name:(ident,gender,raw) for ident,name,gender,raw in chosen}
+              found=set()
+              with tarfile.open(archive,'r:gz') as tar:
+                  for member in tar:
+                      name=pathlib.PurePosixPath(member.name).name
+                      if not member.isfile() or name not in wanted:continue
+                      assert name not in found;found.add(name)
+                      data=tar.extractfile(member).read()
+                      x,sr=sf.read(io.BytesIO(data),dtype='float32',always_2d=True)
+                      x=x.mean(axis=1)
+                      if sr!=16000:
+                          g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype('float32')
+                      ident,gender,raw=wanted[name]
+                      out(kind='fixture',language=lang,gender=gender,source_id=ident,file=name,sha256=filehash(data),seconds=len(x)/16000)
+                      bank[lang].append((ident,x,raw))
+              assert found==set(wanted),(len(found),len(wanted))
+          import unicodedata,re
+          for lang in bank: bank[lang].sort(key=lambda v:v[0])
+          recognizers={k:so.OfflineRecognizer.from_sense_voice(model='sense/model.int8.onnx',tokens='sense/tokens.txt',language=k,use_itn=False,num_threads=2) for k in ('auto','ko','zh')}
+          p=pathlib.Path('sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03')
+          ctc=so.OfflineRecognizer.from_zipformer_ctc(model=str(p/'model.int8.onnx'),tokens=str(p/'tokens.txt'),num_threads=2)
+          calls=collections.Counter()
+          def sense(x,k):
+              m=recognizers[k];stream=m.create_stream();stream.accept_waveform(16000,x);m.decode_stream(stream);calls['sense_'+k]+=1
+              return stream.result.text,str(stream.result.lang).replace('<|','').replace('|>','')
+          def ctc_text(x):
+              stream=ctc.create_stream();stream.accept_waveform(16000,x);ctc.decode_stream(stream);calls['ctc']+=1
+              return stream.result.text
+          def asr(x,lang):return sense(x,lang)[0]
+          from pypinyin import pinyin,Style
+          from opencc import OpenCC
+          from collections import Counter
+          cc=OpenCC('t2s')
+          shard=int(os.environ['SHARD'])
+          sr=16000
+          def norm(t):return cc.convert(''.join(c for c in unicodedata.normalize('NFKC',t).lower() if c.isalnum()))
+          def han(t):return ''.join(c for c in norm(t) if '\u4e00'<=c<='\u9fff')
+          def hangul(t):return ''.join(c for c in t if '\uac00'<=c<='\ud7a3')
+          def correct(text,ref,kind):
+              z=norm(text)
+              if kind=='word':return z==norm(ref)
+              return len(z)==1 and '\u4e00'<=z<='\u9fff' and ref in pinyin(z,style=Style.TONE3,heteronym=True,neutral_tone_with_five=True)[0]
+          def edit(a,b):
+              d=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  q=[i]
+                  for j,y in enumerate(b,1):q.append(min(q[-1]+1,d[j]+1,d[j-1]+(x!=y)))
+                  d=q
+              return d[-1]
+          def decode_audio(data):
+              x,fs=sf.read(io.BytesIO(data),dtype='float32',always_2d=True);x=x.mean(axis=1)
+              if fs!=sr:
+                  g=math.gcd(fs,sr);x=resample_poly(x,sr//g,fs//g).astype('float32')
+              return x
+          # Fixed public source revisions; all references used only for corpus construction and scoring.
+          syrepo='real-ssb22/yali-voice';syrev='faf0bd8a1e121243d3ad3a5b380136787c018233'
+          syllables=['mai3','mai4','ma2','ma3','ma4','ni3','hao3','shi2','shi4','bu4','dui4','liang3']
+          inserts=[]
+          for p in syllables[3*shard:3*shard+3]:
+              data=get(f'https://huggingface.co/datasets/{syrepo}/resolve/{syrev}/wav-syllables/{p}.wav').content
+              inserts.append(('syllable',p,decode_audio(data),filehash(data)))
+          wr='MLCommons/ml_spoken_words';wv='0bc9df68e92fd6bb54176bf7eb29e2b9e97cb218'
+          wb=f'https://huggingface.co/datasets/{wr}/resolve/{wv}/data'
+          md=get(wb+'/splits/zh-CN/splits.tar.gz').content
+          assert filehash(md)=='f53de6cde75623e11bb18661190c6d932f917749bb28f85ffdbac21998c34021'
+          meta={}
+          with tarfile.open(fileobj=io.BytesIO(md),mode='r:gz') as t:
+              m=[m for m in t if m.isfile() and pathlib.PurePosixPath(m.name).name=='dev.csv'][0]
+              rows=csv.reader(io.StringIO(t.extractfile(m).read().decode('utf-8-sig')));next(rows)
+              for row in rows:
+                  if len(row)!=5:continue
+                  link,word,valid,spk,gender=row
+                  if valid.lower().strip() not in ('true','1','yes') or len(word)!=2 or not all('\u4e00'<=c<='\u9fff' for c in word):continue
+                  meta[pathlib.Path('_'.join(link.split('/'))).stem]=(word,spk)
+          data=get(wb+'/opus/zh-CN/dev/audio/0.tar.gz').content
+          assert filehash(data)=='0e766fc5ea226baf76052f49e6e036ac46ad8c0a0424237aac53be91ddeadcc4'
+          candidates=[]
+          with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as t:
+              for m in t:
+                  key=pathlib.PurePosixPath(m.name).stem
+                  if not m.isfile() or key not in meta:continue
+                  word,spk=meta[key];raw=t.extractfile(m).read()
+                  try:x=decode_audio(raw)
+                  except Exception:continue
+                  if .18<=len(x)/sr<=1.6:candidates.append((key,word,spk,x,filehash(raw)))
+          selected=[];used=set();speakers=set()
+          for key,word,spk,x,h in sorted(candidates,key=lambda v:hashlib.sha256(v[0].encode()).hexdigest()):
+              if word in used or spk in speakers:continue
+              selected.append(('word',word,x,h));used.add(word);speakers.add(spk)
+              if len(selected)==24:break
+          assert len(selected)==24
+          # Use second half of previous word corpus, different from first 12; already studied in isolated evaluation.
+          inserts+=selected[12+3*shard:15+3*shard]
+          # New insertion pairings: first half of isolated word corpus; not independent word recordings.
+          inserts+=selected[3*shard:3*shard+3]
+          # All detection parameters are fixed in code before first inference.
+          # Only PCM enters scan(). References and edit boundaries are restricted to score().
+          def valid(t):
+              z=norm(t)
+              return len(z) in (1,2) and z==han(z)
+          def pad(x):
+              missing=max(0,round(.6*sr)-len(x))
+              return np.pad(x,(missing//2,missing-missing//2)).astype('float32')
+          def clusters(rows):
+              # Every cluster is a repeated character hypothesis localized in time.
+              # Never use edit boundaries, reference text, or known word length.
+              by=collections.defaultdict(list)
+              for z in rows:by[z['text']].append(z)
+              result=[]
+              for text,items in by.items():
+                  pending=sorted(items,key=lambda z:(z['a'],z['b']))
+                  while pending:
+                      seed=max(pending,key=lambda z:(z['score'],-z['a']))
+                      mid=(seed['a']+seed['b'])/2
+                      # Fixed radius prevents chaining across separate occurrences.
+                      group=[z for z in pending if abs((z['a']+z['b'])/2-mid)<=.25*sr and min(z['b'],seed['b'])>max(z['a'],seed['a'])]
+                      if not group:group=[seed]
+                      used={id(z) for z in group};pending=[z for z in pending if id(z) not in used]
+                      au=[z for z in group if z['auto_lang']=='zh' and norm(z['auto'])==text and norm(z['zh'])==text]
+                      sc=[z for z in group if norm(z['ctc'])==text and norm(z['zh'])==text]
+                      forced=[z for z in group if norm(z['zh'])==text]
+                      ko=[z for z in group if z['auto_lang']=='ko' and bool(hangul(z['auto'])) and bool(hangul(z['ko']))]
+                      centers=lambda items:len({round((z['a']+z['b'])/(2*sr),3) for z in items})
+                      widths=lambda items:len({z['b']-z['a'] for z in items})
+                      # Duration preference is a broad prior, not a known reference length.
+                      # Use width nearest .35 s/character; tolerate different syllable rates.
+                      def local(z):
+                          width=(z['b']-z['a'])/sr
+                          pref=max(0,1-abs(width-.35*len(text))/.5)
+                          return 2*int(norm(z['zh'])==text)+2*int(norm(z['ctc'])==text)+2*int(z['auto_lang']=='zh' and norm(z['auto'])==text)+pref+.1*z['vf']
+                      best=max(group,key=lambda z:(local(z),z['b']-z['a'],-z['a']))
+                      # Repeated evidence, diversity in crop positions, and Korean-auto opposition.
+                      diversity=centers(forced)
+                      support=2*math.log1p(len(au))+1.4*math.log1p(len(sc))+math.log1p(diversity)+.5*widths(forced)
+                      opposition=1.5*len(ko)/max(1,len(group))
+                      quality=local(best)+support-opposition
+                      gate=centers(au)>=2 and widths(au)>=2 and (len(sc)>=1 or centers(forced)>=4) and len(ko)/max(1,len(group))<=.5
+                      strict=gate and centers(au)>=3 and len(sc)>=2 and widths(forced)>=2 and len(ko)/max(1,len(group))<=.25
+                      result.append(dict(best,cluster_score=quality,n=len(group),auto_support=len(au),auto_centers=centers(au),auto_widths=widths(au),ctc_support=len(sc),forced_support=len(forced),forced_widths=widths(forced),ko_opposition=len(ko),gate=bool(gate),conservative=bool(strict),cluster=True))
+              return sorted(result,key=lambda z:(-z['cluster_score'],z['a'],z['text']))
+          def scan(x):
+              rows=[];tested=0;vad_skipped=0
+              for width in (.2,.3,.4,.6,.8,1.0):
+                  n=round(width*sr)
+                  for a in range(0,len(x)-n+1,1600):
+                      b=a+n;clip=x[a:b];vf=float(vad_frames(clip).mean())
+                      if vf<.2:vad_skipped+=1;continue
+                      tested+=1
+                      at,al=sense(clip,'auto')
+                      kt,kl=sense(clip,'ko')
+                      zt,zl=sense(clip,'zh')
+                      ct=ctc_text(clip)
+                      # Padded inference is a separate hypothesis, not a substituted reference.
+                      pt=asr(pad(clip),'zh') if width<.6 else zt
+                      candidates=sorted({norm(t) for t in (zt,ct,pt) if valid(t)})
+                      for t in candidates:
+                          sa=norm(at)==t and al=='zh'
+                          sc=norm(ct)==t and norm(zt)==t
+                          sp=norm(pt)==t and norm(zt)==t
+                          kn=not hangul(kt)
+                          zh=norm(zt)==t
+                          votes=int(zh)+int(norm(ct)==t)+int(sa)+int(sp)
+                          score=3*int(sc)+2*int(sa)+int(sp)+int(kn)+.1*vf
+                          rows.append(dict(a=a,b=b,text=t,auto=at,auto_lang=al,ko=kt,zh=zt,ctc=ct,padded=pt,vf=vf,score=score,dual=bool(sc and (sa or kn)),sense=bool(sa and zh),broad=bool(sc or (sa and zh) or (sp and zh and kn)),votes=votes))
+              def top(key):
+                  selected=[]
+                  for z in sorted((z for z in rows if z[key]),key=lambda z:(-z['score'],z['b']-z['a'],z['a'],z['text'])):
+                      if any(z['text']==q['text'] and max(0,min(z['b'],q['b'])-max(z['a'],q['a']))/max(1,min(z['b']-z['a'],q['b']-q['a']))>=.5 for q in selected):continue
+                      selected.append(z)
+                      if len(selected)==3:break
+                  return selected
+              ranked={k:top(k) for k in ('dual','sense','broad')}
+              grouped=clusters(rows)
+              def diverse(key=None):
+                  out=[]
+                  for z in grouped:
+                      if key is not None and not z[key]:continue
+                      # At most one occurrence of the same text among the three displayed candidates.
+                      if any(q['text']==z['text'] for q in out):continue
+                      out.append(z)
+                      if len(out)==3:break
+                  return out
+              ranked.update(cluster=diverse(),gate=diverse('gate'),conservative=diverse('conservative'))
+              return rows,ranked,tested,vad_skipped
+          def score(x,truth=None):
+              rows,ranked,n,skipped=scan(x)
+              def record(z):
+                  a,b=z['a'],z['b'];r={**z,'a':a/sr,'b':b/sr}
+                  if truth is not None:
+                      l,h,ref,kind=truth
+                      ov=max(0,min(b,h)-max(a,l));iou=ov/max(1,max(b,h)-min(a,l))
+                      r.update(iou=iou,coverage=ov/(h-l),hit=iou>=.3 and ov/(h-l)>=.5,content_correct=correct(z['text'],ref,kind))
+                  return r
+              rr=[record(z) for z in rows]
+              lattice={}
+              if truth is not None:
+                  for w in (.2,.3,.4,.6,.8,1.0):
+                      subset=[z for z in rr if abs(z['b']-z['a']-w)<1e-6]
+                      ok=[z for z in subset if z['hit'] and z['content_correct']]
+                      lattice[str(w)]={'candidate_count':len(subset),'any_hit':any(z['hit'] for z in subset),'any_correct':bool(ok),'best':max(ok,key=lambda z:z['iou']) if ok else None}
+              return {'ranked':{k:[record(z) for z in v] for k,v in ranked.items()},'lattice':lattice,'tested':n,'vad_skipped':skipped,'all_candidates':len(rows)}
+          for i,(kind,ref,insert,h) in enumerate(inserts):
+              cohort='repeat' if i<6 else 'new_pairing'
+              ident,source,raw=bank['ko'][(shard*4+i+(5 if i>=6 else 0))%len(bank['ko'])]
+              n=round(3.2*sr);flags=vad_frames(source);nf=n//320
+              assert len(source)>=n
+              sums=np.convolve(flags,np.ones(nf,dtype=int),mode='valid');ties=np.flatnonzero(sums==sums.max())
+              a=int(ties[np.argmin(abs(ties*320-(len(source)-n)//2))])*320
+              clean=source[a:a+n].copy()
+              at=round([.93,1.47,2.11,1.19,1.73,2.23,.67,1.37,2.03][i]*sr)
+              mixed=np.concatenate([clean[:at],insert,clean[at:]])
+              base=asr(mixed,'auto')
+              iso={'sense_zh':asr(insert,'zh'),'sense_zh_padded':asr(pad(insert),'zh'),'ctc':ctc_text(insert)}
+              control=score(clean)
+              result=score(mixed,(at,at+len(insert),ref,kind))
+              out(kind='control',cohort=cohort,shard=shard,fixture=i,source_id=ident,background_sha256=filehash(clean.tobytes()),baseline=asr(clean,'auto'),**control)
+              out(kind='mixed',cohort=cohort,shard=shard,fixture=i,source_id=ident,insert_kind=kind,ref=ref,insert_sha256=h,truth=[at/sr,(at+len(insert))/sr],duration=len(insert)/sr,baseline=base,baseline_content=correct(han(base),ref,kind),isolated=iso,isolated_correct={k:correct(v,ref,kind) for k,v in iso.items()},**result)
+          silence=score(np.zeros(3*sr,dtype='float32'))
+          out(kind='silence_control',shard=shard,**silence)
+          out(kind='complete',shard=shard,calls=dict(calls),scope='public repeat and new insertion pairings; no independent natural mixed audio; no automatic replacement; lattice oracle only')
+          PY
